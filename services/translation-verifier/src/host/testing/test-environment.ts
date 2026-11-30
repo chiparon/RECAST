@@ -5,6 +5,7 @@ import { MAVEN_COVERAGE_GOALS } from "./test-runner.js";
 import { access, lstat, mkdir, readFile, realpath, stat, readdir, writeFile } from "node:fs/promises";
 import { join, relative, resolve, sep } from "node:path";
 import type { VerificationInput } from "../../types.js";
+import { retainedTestDirectory, retainedTestRoot } from "../test-artifacts.js";
 import {
   relativePath,
   type TargetTest,
@@ -77,6 +78,48 @@ type ProjectConfig = {
   entries: readonly string[];
 };
 
+/** Preview the retained test location without starting tools or creating a harness.
+ * Actual write authorization and framework binding happen after translation. */
+export async function previewContractTestEnvironment(
+  projectRoot: string, language: string, moduleId?: string,
+): Promise<{ framework?: TestFramework; testRoot?: string }> {
+  const directory = moduleId === undefined ? undefined : retainedTestDirectory(moduleId);
+  const namespace = (framework: TestFramework, sourceRoot: string) => {
+    const agentRoot = normalizeConfiguredRoot(sourceRoot, framework) + "/translation-verifier";
+    return { framework, testRoot: directory ? retainedTestRoot(directory, agentRoot) : agentRoot };
+  };
+  try {
+    const root = await existingDirectory(projectRoot, "target project");
+    switch (normalizeLanguage(language)) {
+      case "javascript": {
+        const { framework, roots } = await nodeConfiguration(root);
+        return namespace(framework, roots[0] ?? "tests");
+      }
+      case "python":
+        return namespace("pytest", (await pythonConfiguredRoots(root))[0] ?? "tests");
+      case "java": {
+        const { framework, configuredRoots } = await javaConfiguration(root);
+        // A generated JAR may later select the Maven harness in place of src/test/java.
+        if (framework === "maven" && !configuredRoots.length && !await directoryExists(join(root, "src/test/java"))) return { framework };
+        return namespace(framework, configuredRoots[0] ?? "src/test/java");
+      }
+      case "csharp": {
+        const project = await dotnetProject(root);
+        return project.testDirectory ? namespace("dotnet", project.testDirectory) : { framework: "dotnet",
+          testRoot: directory ? directory + "/tests" : ".translation-verifier-tests/dotnet/tests/translation-verifier" };
+      }
+      case "native":
+        return await fileExists(join(root, "CMakeLists.txt")) ? { framework: "cmake", testRoot: (directory ?? ".translation-verifier-tests/native") + "/tests" } : {};
+      default:
+        return {};
+    }
+  } catch {
+    // Absent/ambiguous/malformed configuration leaves the draft in scenario form.
+    // The regular resolver will supply its full diagnostic if the condition persists.
+    return {};
+  }
+}
+
 /**
  * Resolve the target project's framework-owned test directories and runner.
  * The returned paths are project-relative and have already been checked on disk.
@@ -110,12 +153,12 @@ export async function resolveTestEnvironment(
     }
     default:
       throw new Error(
-        `Unsupported target language for test environment resolution: ${input.targetLanguage}`,
+        `Unsupported target language for test environment resolution: ${input.targetLanguage}. Available runners: Python/pytest, Java/Maven or Gradle, JS/TS/Jest or Vitest, C#/.NET, C/C++/CMake. Installing an interpreter alone will not add a runner.`,
       );
   }
 }
 
-async function resolveJavaEnvironment(root: string, retainedDirectory?: string): Promise<TestEnvironment> {
+async function javaConfiguration(root: string) {
   const pom = join(root, "pom.xml");
   const gradle = join(root, "build.gradle");
   const gradleKotlin = join(root, "build.gradle.kts");
@@ -140,8 +183,13 @@ async function resolveJavaEnvironment(root: string, retainedDirectory?: string):
   const configuredRoots = candidate.framework === "maven"
     ? mavenTestSourceRoots(config)
     : gradleTestSourceRoots(config);
+  return { framework: candidate.framework, config, configuredRoots };
+}
+
+async function resolveJavaEnvironment(root: string, retainedDirectory?: string): Promise<TestEnvironment> {
+  const { framework, config, configuredRoots } = await javaConfiguration(root);
   const defaultRoot = "src/test/java";
-  if (candidate.framework === "maven" && configuredRoots.length === 0 && !(await directoryExists(join(root, defaultRoot)))) {
+  if (framework === "maven" && configuredRoots.length === 0 && !(await directoryExists(join(root, defaultRoot)))) {
     // Compiled production skeletons can use a stable Host-owned JUnit harness
     // without adding test dependencies to the production project.
     const compiledOutput = await mavenCompiledOutput(root, config);
@@ -155,11 +203,11 @@ async function resolveJavaEnvironment(root: string, retainedDirectory?: string):
     }
   }
   return {
-    framework: candidate.framework,
-    testRoots: await agentTestRoots(root, configuredRoots.length ? configuredRoots : [defaultRoot], candidate.framework, configuredRoots.length === 0),
+    framework,
+    testRoots: await agentTestRoots(root, configuredRoots.length ? configuredRoots : [defaultRoot], framework, configuredRoots.length === 0),
     targetTest: {
-      executable: await wrapperOrCommand(root, candidate.framework === "maven" ? "mvnw" : "gradlew"),
-      args: candidate.framework === "maven" ? [...MAVEN_COVERAGE_GOALS] : ["test"],
+      executable: await wrapperOrCommand(root, framework === "maven" ? "mvnw" : "gradlew"),
+      args: framework === "maven" ? [...MAVEN_COVERAGE_GOALS] : ["test"],
     },
   };
 }
@@ -225,7 +273,7 @@ async function createMavenHarness(root: string, productionPom: string, compiled:
   };
 }
 
-async function resolveDotnetEnvironment(root: string, retainedDirectory?: string): Promise<TestEnvironment> {
+async function dotnetProject(root: string): Promise<{ path: string; testDirectory?: string }> {
   const entries = await readdir(root, { recursive: true });
   const projects: string[] = [];
   for (const name of entries) {
@@ -241,7 +289,7 @@ async function resolveDotnetEnvironment(root: string, retainedDirectory?: string
     const project = projects[0]!;
     const directory = project.includes("/") ? project.slice(0, project.lastIndexOf("/")) : "";
     if (!directory) throw new Error("C# test project must be in a dedicated test directory.");
-    return { framework: "dotnet", testRoots: await agentTestRoots(root, [directory], "dotnet"), targetTest: { executable: "dotnet", args: ["test", project] } };
+    return { path: project, testDirectory: directory };
   }
 
   // Keep a stable Host-owned xUnit harness when the production skeleton has
@@ -250,7 +298,15 @@ async function resolveDotnetEnvironment(root: string, retainedDirectory?: string
     .map((name) => name.replaceAll("\\", "/"))
     .filter((name) => name.endsWith(".csproj") && !name.split("/").some((part) => ["obj", "bin", ".git", ".translation-verifier-tests", ".recast-tests"].includes(part)));
   if (productionProjects.length !== 1) throw new Error("C# target project must contain one production project when no test project is present.");
-  const productionProject = productionProjects[0]!;
+  return { path: productionProjects[0]! };
+}
+
+async function resolveDotnetEnvironment(root: string, retainedDirectory?: string): Promise<TestEnvironment> {
+  const project = await dotnetProject(root);
+  if (project.testDirectory) {
+    return { framework: "dotnet", testRoots: await agentTestRoots(root, [project.testDirectory], "dotnet"), targetTest: { executable: "dotnet", args: ["test", project.path] } };
+  }
+  const productionProject = project.path;
   const productionAbsolute = join(root, productionProject);
   const productionText = await readText(productionAbsolute);
   const targetFramework = productionText.match(/<TargetFramework(?:s)?[^>]*>\s*([^<]+)\s*<\/TargetFramework(?:s)?>/i)?.[1]?.trim() ?? "net8.0";
@@ -285,7 +341,7 @@ async function resolveDotnetEnvironment(root: string, retainedDirectory?: string
   };
 }
 
-async function resolvePythonEnvironment(root: string): Promise<TestEnvironment> {
+async function pythonConfiguredRoots(root: string): Promise<string[]> {
   const configFiles = ["pytest.ini", "pyproject.toml", "setup.cfg"];
   const configs: ProjectConfig[] = [];
   for (const name of configFiles) {
@@ -299,7 +355,11 @@ async function resolvePythonEnvironment(root: string): Promise<TestEnvironment> 
         ? /^\s*\[tool:pytest\]/m.test(entries[0] ?? "")
         : /\[tool\.pytest\.ini_options\]/.test(entries[0] ?? ""),
   );
-  const configuredRoots = config ? parsePythonTestPaths(config.entries[0] ?? "") : [];
+  return config ? parsePythonTestPaths(config.entries[0] ?? "") : [];
+}
+
+async function resolvePythonEnvironment(root: string): Promise<TestEnvironment> {
+  const configuredRoots = await pythonConfiguredRoots(root);
   const testRoots = await agentTestRoots(root, configuredRoots.length > 0 ? configuredRoots : ["tests"], "pytest", configuredRoots.length === 0);
   return {
     framework: "pytest",
@@ -313,7 +373,7 @@ async function resolvePythonEnvironment(root: string): Promise<TestEnvironment> 
   };
 }
 
-async function resolveNodeEnvironment(root: string): Promise<TestEnvironment> {
+async function nodeConfiguration(root: string) {
   const packagePath = join(root, "package.json");
   if (!(await fileExists(packagePath))) {
     throw new Error("Could not find package.json for the JavaScript or TypeScript target project.");
@@ -334,6 +394,11 @@ async function resolveNodeEnvironment(root: string): Promise<TestEnvironment> {
   const framework: TestFramework = hasJest ? "jest" : "vitest";
   const roots = (await nodeTestRoots(root, framework, packageJson))
     .filter((directory) => !isNodeProjectRoot(directory));
+  return { framework, roots };
+}
+
+async function resolveNodeEnvironment(root: string): Promise<TestEnvironment> {
+  const { framework, roots } = await nodeConfiguration(root);
   return {
     framework,
     testRoots: await agentTestRoots(root, roots.length ? roots : ["tests"], framework, roots.length === 0),

@@ -2,8 +2,9 @@ import { createHash } from 'node:crypto';
 import { mkdir, readdir, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { prepareNativeTests } from './native-test.js';
+import { pythonEnvironmentProbe } from './testing/python-environment.js';
 import { readProjectFile, resolveSafePath, type ToolRuntimeContext, type ToolState } from './tools/common.js';
-import { readRetainedTestSuite, retainedTestDirectory, RETAINED_TEST_README, RETAINED_TEST_RUNNER } from './test-artifacts.js';
+import { readRetainedTestSuite, retainedGitAttributes, retainedTestDirectory, RETAINED_TEST_README, RETAINED_TEST_RUNNER } from './test-artifacts.js';
 import type { RetainedTestSuite, TestRetention } from '../types.js';
 const ignored = new Set(['bin', 'obj', 'build', 'target', 'coverage', '__pycache__', '.pytest_cache', 'node_modules', 'results']);
 const digest = (content: string | Buffer) => createHash('sha256').update(content).digest('hex');
@@ -30,6 +31,11 @@ export function createTestArtifactRecorder(runtime: ToolRuntimeContext, state: T
       const absolute = resolveSafePath(runtime.targetProjectPath, path);
       await mkdir(dirname(absolute), { recursive: true }); await writeFile(absolute, text, 'utf8'); paths.add(path);
     };
+    // The manifest pins exact bytes, including when Git checks out a suite on Windows.
+    await put(retainedGitAttributes.path, retainedGitAttributes.content);
+    for (const root of runtime.testRoots.filter(root => !root.startsWith(directory + '/'))) {
+      await put(`${root}/.gitattributes`, retainedGitAttributes.content);
+    }
     await put(`${directory}/.gitignore`, 'bin/\nobj/\nbuild/\ntarget/\nresults/\n__pycache__/\n.pytest_cache/\ntests.xml\ngcov.json\n');
     if (runtime.testRunner === 'pytest') await put(`${directory}/requirements.txt`, 'pytest>=8,<10\npytest-cov>=5,<8\n');
     if (runtime.testRunner === 'cmake' && testPaths.length) {
@@ -82,8 +88,21 @@ try {
   run(process.execPath,[path.join(pkg,framework==='jest'?'bin/jest.js':'vitest.mjs'),...(framework==='jest'?['--runInBand','--runTestsByPath',...tests,'--roots',root,'--json','--outputFile',report]:['run',...tests,'--reporter=json','--outputFile='+report])]);
   const counts=JSON.parse(fs.readFileSync(report,'utf8'));if(!(counts.numPassedTests>0)||counts.numFailedTests>0) throw new Error('No passing executed tests, or test failures remain.');
  } else if(framework==='pytest') {
-  const local=path.join(root,'.venv',process.platform==='win32'?'Scripts/python.exe':'bin/python');
-  run(process.env.PYTHON_COMMAND || (fs.existsSync(local)?local:process.platform==='win32'?'python.exe':'python3'),['-m','pytest',...tests,'--junitxml='+path.join(results,'tests.xml'),'-o','cache_dir='+path.join(results,'cache')]);
+  const os=require('node:os'), win=process.platform==='win32', suffix=win?'Scripts/python.exe':'bin/python';
+  const local=path.join(root,'.venv',suffix), cache=win?(process.env.LOCALAPPDATA||path.join(os.homedir(),'AppData','Local')):(process.env.XDG_CACHE_HOME||path.join(os.homedir(),'.cache'));
+  const candidates=process.env.PYTHON_COMMAND?[process.env.PYTHON_COMMAND]:fs.existsSync(local)?[local]:[
+   process.env.VIRTUAL_ENV&&path.join(process.env.VIRTUAL_ENV,suffix),path.join(cache,'recast','verifier-tools','python',suffix),
+   process.env.CONDA_PREFIX&&path.join(process.env.CONDA_PREFIX,win?'python.exe':'bin/python'),
+   ...(process.env.PATH||'').split(path.delimiter).filter(p=>path.isAbsolute(p)).flatMap(dir=>(win?['python.exe']:['python3','python']).map(n=>path.join(dir,n)))
+  ].filter(p=>p&&fs.existsSync(p));
+  let exe;const errors=[];
+  for(const p of new Set(candidates)){
+   if(win && p.toLowerCase().replaceAll('\\\\','/').includes('/microsoft/windowsapps/'))continue;
+   const q=spawnSync(p,['-I','-B','-c',${runtime.testRunner==='pytest'?JSON.stringify(pythonEnvironmentProbe):"''"},path.join(root,'pyproject.toml')],{cwd:os.tmpdir(),encoding:'utf8',windowsHide:true,timeout:8000});
+   try {const info=JSON.parse(q.stdout); if(q.status===0 && !info.issues.length){exe=info.executable;break;} errors.push(p+': '+info.issues.join('; '));} catch {errors.push(p+': interpreter probe failed');}
+  }
+  if(!exe)throw new Error('Python Verifier environment unavailable: '+errors.join(' | ')+'. Set PYTHON_COMMAND.');
+  run(exe,['-m','pytest',...tests,'--junitxml='+path.join(results,'tests.xml'),'-o','cache_dir='+path.join(results,'cache')]);
  } else if(framework==='dotnet') {
   const report=path.join(results,'tests.trx');fs.rmSync(report,{force:true});
   const classes=tests.flatMap(file=>{const source=fs.readFileSync(path.join(root,file),'utf8');const ns=source.match(/\\bnamespace\\s+([\\w.]+)/)?.[1];return [...source.matchAll(/\\bclass\\s+(\\w+)/g)].map(match=>[ns,match[1]].filter(Boolean).join('.'));});

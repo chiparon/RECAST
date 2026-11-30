@@ -70,7 +70,9 @@ import { HttpModuleHierarchyPlanner } from '../apps/vscode-extension/src/module-
 import { projectPlanHash } from '../services/code-intelligence-service/src/project-analysis.js';
 import { prepareDirectModuleTranslationScope, prepareIntegrationTranslationScope, prepareModuleTranslationScope } from '../apps/vscode-extension/src/module-translation-handoff.js';
 import { WorkspaceTranslationHost } from '../apps/vscode-extension/src/workspace-translation-host.js';
+import { indexedPublicDeclarations } from '../apps/vscode-extension/src/project-pipeline-plan.js';
 import type { ImplementationReferenceSelection } from '../services/adaptation-service/src/reference-selection-policy.js';
+import { restoreReviewedRetrieval } from './reviewed-retrieval.js';
 import { ConfiguredModelReranker } from '../apps/vscode-extension/src/model-reranker.js';
 import { CodexWorkspaceTranslationRuntime } from '../services/adaptation-service/src/codex-workspace-translation-runtime.js';
 import { prepareProjectIntegrationContext } from '../services/adaptation-service/src/project-integration-context.js';
@@ -82,6 +84,8 @@ import {
   classifyOfflineVerifierFailure,
   createOfflineVerifierChatModel,
   isOfflineVerifierTraceEvent,
+  offlineContractDraft,
+  type DraftRollbackRecord,
 } from './translation-verifier-offline.js';
 import type { FunctionGroupVerificationInput, FunctionGroupVerificationResult } from '../services/translation-verifier/src/types.js';
 import { buildModuleFunctionMapping, discoverExecutableFunctions, expandClassLevelFunctions, type ModuleFunctionMapping } from './module-function-mapping.js';
@@ -400,6 +404,7 @@ interface ModuleReport {
     status?: WorkspaceTranslationRun['status'];
     restored: boolean;
     baselineMatches?: boolean;
+    contractTests?: DraftRollbackRecord[];
     error?: string;
   };
   baselineHashes?: Record<string, string | null>;
@@ -554,7 +559,7 @@ const report = {
   dryRun,
   database,
   targetRoot,
-  topK, referenceSelectionMode: autoSelectReferences ? 'automatic-implementation-v2' : 'manual-ranks', candidateRanks: autoSelectReferences ? undefined : candidateRanks, ...(candidateRanksMapPath ? { candidateRanksMapPath, candidateRanksByModule: Object.fromEntries(candidateRanksByModule) } : {}),
+  topK, referenceSelectionMode: autoSelectReferences ? 'automatic-implementation-v3' : 'manual-ranks', candidateRanks: autoSelectReferences ? undefined : candidateRanks, ...(candidateRanksMapPath ? { candidateRanksMapPath, candidateRanksByModule: Object.fromEntries(candidateRanksByModule) } : {}),
   gates: {} as { compile: string; verification: string | undefined; hiddenSuite: string },
   target: {} as { repositoryId?: string; analysisRevision?: string; projectId?: string; project?: string; modules?: number; hierarchy?: unknown },
   protocol: undefined as undefined | { path: string; taskIdentity: string; entries: number },
@@ -829,6 +834,11 @@ try {
   // The translation side is built once and reused, exactly like the backend the
   // extension owns; it is only created for a real run.
   let translation: { host: WorkspaceTranslationHost } | undefined;
+  let activeDraft: ReturnType<typeof offlineContractDraft> | undefined;
+  const verifierEnv = { ...process.env, DEEPSEEK_API_KEY: modelApiKey };
+  const skeletonIndex = !dryRun && modelApiKey ? await codeIntelligence.structuralIndexForPath(targetRoot).catch(() => undefined) : undefined;
+  const declarations = skeletonIndex?.analysisRevision === targetScope.analysisRevision
+    ? indexedPublicDeclarations(skeletonIndex.symbols, file => file) : new Map<string, string[]>();
   if (!dryRun) {
     if (workspaceAgent !== 'codex') throw new Error(`Unsupported pipeline workspace agent: ${workspaceAgent}. Set ADAPTATION_WORKSPACE_AGENT=codex.`);
     const codexHome = await prepareDeepSeekCodexHome({
@@ -842,6 +852,7 @@ try {
     cleanups.push(() => codexHome.cleanup());
     const runtime = new CodexWorkspaceTranslationRuntime({
       workspaceRoot: targetRoot,
+      onTranslatorStart: () => activeDraft?.onTranslatorStart(),
       compileCommand,
       ...(verification ? { verification } : {}),
       codexCommand: process.env.ADAPTATION_CODEX_COMMAND?.trim() || 'codex',
@@ -905,13 +916,11 @@ try {
         const saved = JSON.parse(readFileSync(resolve(reviewedReport), 'utf8')) as typeof report;
         const reviewed = saved.modules.find(item => item.moduleId === module.id);
         if (saved.database !== database || saved.target.repositoryId !== targetScope.repositoryId ||
-            saved.target.analysisRevision !== targetScope.analysisRevision || saved.topK !== topK ||
-            reviewed?.requirement !== requirement || !reviewed.retrievalCandidates?.length) throw new Error('Reviewed Top4 does not match the current target, requirement and revision.');
-        candidates = reviewed.retrievalCandidates;
-        if(autoSelectReferences) {
-          if(!reviewed.referenceSelection) throw new Error('Reviewed preview has no automatic reference decision');
-          entry.referenceSelection = reviewed.referenceSelection;
-        }
+            saved.target.analysisRevision !== targetScope.analysisRevision || saved.topK !== topK)
+          throw new Error('Reviewed Top4 does not match the current target, requirement and revision.');
+        const restored = restoreReviewedRetrieval(reviewed, requirement, autoSelectReferences);
+        candidates = restored.candidates;
+        entry.referenceSelection = restored.decision;
         console.log('  使用开发人员已审阅的同一份 Top4');
       } else for (let attempt = 0; ; attempt++) {
         try {
@@ -932,7 +941,7 @@ try {
         repository: candidate.repository, name: candidate.sourceModule?.name ?? candidate.title,
         moduleId: candidate.sourceModule?.moduleId, score: candidate.score.overall, language: candidate.language, summary: candidate.summary,
         sourceFiles: candidate.sourceModule?.sourceFiles ?? [], coreApis: candidate.sourceModule?.coreApis ?? [] }));
-      if (autoSelectReferences && !entry.referenceSelection) {
+      if (autoSelectReferences && candidates.length && !entry.referenceSelection) {
         const decision = currentReferenceSelection as ImplementationReferenceSelection | undefined;
         if(!decision) throw new Error('Automatic selector did not return a valid decision; hybrid fallback must not choose references');
         entry.referenceSelection = {...decision, candidateIds:candidates.slice(0,decision.selected.length).map(c=>c.id)};
@@ -952,8 +961,8 @@ try {
           language: top.language, score: top.score.overall, title: top.title };
         for (const candidate of entry.selectedCandidates) console.log(`  Selected Top-${candidate.rank}: ${candidate.repository} / ${candidate.name} score=${candidate.score.toFixed(3)}`);
       } else {
-        entry.fallbackReason = 'no selected history candidate with source files';
-        console.log('  ! 选中候选没有可读取源码，切换到需求直实现 Translator');
+        entry.fallbackReason = entry.referenceSelection?.selected.length === 0 ? 'no supported implementation reference' : 'no selected history candidate with source files';
+        console.log('  将根据公开需求和目标接口直接实现模块。');
       }
       let verifierSourceRoot: string | undefined;
       let historyViewRoot: string | undefined;
@@ -1008,9 +1017,10 @@ try {
             console.log(`  ! 历史源码不可读，切换需求直实现：${description.slice(0, 180)}`);
           }
         }
+        const decisionNotes = entry.referenceSelection ? JSON.stringify({referenceEvidence:entry.referenceSelection.selected,missingResponsibilities:entry.referenceSelection.missingResponsibilities}) : '';
         scope = top ? await prepareModuleTranslationScope({ workspaceRoot: targetRoot, target, candidates: selectedCandidates,
-          requirement, decisionNotes: entry.referenceSelection ? JSON.stringify({referenceEvidence:entry.referenceSelection.selected,missingResponsibilities:entry.referenceSelection.missingResponsibilities}) : '', relatedWriteFiles, moduleProtocol, ...(historyView ? { historyView } : {}) })
-          : await prepareDirectModuleTranslationScope({ workspaceRoot: targetRoot, target, requirement, decisionNotes: '', relatedWriteFiles, moduleProtocol });
+          requirement, decisionNotes, relatedWriteFiles, moduleProtocol, ...(historyView ? { historyView } : {}) })
+          : await prepareDirectModuleTranslationScope({ workspaceRoot: targetRoot, target, requirement, decisionNotes, relatedWriteFiles, moduleProtocol });
       // Experiment hook, off by default. A full-project run already adds a
       // host-computed direct dependency closure to writeFiles. This opt-in only
       // widens the read inventory for diagnostics; it never widens writes.
@@ -1044,6 +1054,9 @@ try {
       const moduleScopeId = host.rememberModuleScope(scope);
       const described = await host.handle({ type: 'WORKSPACE_TRANSLATION', requestId: `describe-${index}`, action: 'describe', moduleScopeId });
       if (described.type !== 'WORKSPACE_TRANSLATION_RESULT' || !described.profile) throw new Error(`describe failed: ${JSON.stringify(described)}`);
+      if (modelApiKey) activeDraft = offlineContractDraft({ root: targetRoot, moduleId: module.id, target, requirement: retrievalRequirement,
+        publicDeclarations: module.sourceFiles.flatMap(file => declarations.get(file) ?? []), protectedFiles: verification?.protectedFiles ?? [],
+        env: verifierEnv, rollbackDrafts: !keepProjectUntilEnd, log: message => console.log('    ' + message) });
       const startedRun = await host.handle({ type: 'WORKSPACE_TRANSLATION', requestId: `start-${index}`, action: 'start',
         moduleScopeId, profileId: described.profile.profileId });
       if (startedRun.type !== 'WORKSPACE_TRANSLATION_RESULT' || !startedRun.run) throw new Error(`start failed: ${JSON.stringify(startedRun)}`);
@@ -1148,13 +1161,17 @@ try {
         let useTranslationVerification = mapping.functions.length > 0 && mapping.unmatchedFunctions.length === 0 && Boolean(verifierSourceRoot && top?.sourceModule);
         entry.verificationMode = useTranslationVerification ? 'translation-fidelity' : 'requirement';
         let requirementFunctions = [...mapping.unmatchedFunctions, ...mapping.functions.map(({ target }) => target)];
+        const draftOptions = await activeDraft?.forVerifier();
         if (!useTranslationVerification && requirementFunctions.length === 0 && mapping.nonExecutableFunctions.length > 0) {
           // Interfaces, enums, and delegates are structural declarations. They
           // cannot produce executable line coverage, so a passing compile and
           // the host's contract checks are sufficient; do not send them into
           // an Agent loop that can only return coverage-unavailable.
-          entry.verificationDisposition = 'not-applicable';
-          console.log(`    函数组验证：跳过（${mapping.nonExecutableFunctions.length} 个接口/枚举声明没有可执行函数体）`);
+          const draft = draftOptions?.contractTestDraft;
+          const unbound = !!(draft?.scenarios.length || draft?.files.length);
+          entry.verificationDisposition = unbound ? 'agent-uncertain' : 'not-applicable';
+          console.log(unbound ? '    首批契约场景没有可绑定的行为入口，尚未验证。'
+            : `    函数组验证：跳过（${mapping.nonExecutableFunctions.length} 个接口/枚举声明没有可执行函数体）`);
         } else if (!useTranslationVerification && requirementFunctions.length === 0) {
           entry.translationVerification = {
             status: 'failure', reason: 'mapping-invalid',
@@ -1165,7 +1182,8 @@ try {
           console.log('    函数组验证：跳过（目标模块没有可验证函数）');
         } else {
         const verificationHost = createLangChainFunctionGroupAgentHost({
-          model: createOfflineVerifierChatModel(process.env),
+          model: createOfflineVerifierChatModel(verifierEnv),
+          ...draftOptions,
           limits: {
             maxDurationMs: Number(process.env.TRANSLATION_VERIFIER_MAX_DURATION_MS ?? 600_000),
             maxTurns: Number(process.env.TRANSLATION_VERIFIER_MAX_TURNS ?? 48),
@@ -1314,6 +1332,9 @@ try {
       console.log(`  ${entry.status === 'completed' ? '✓' : '✗'} ${entry.status} turns=${run.modelTurns} acceptance=${entry.acceptance ?? '-'} ` +
         `files=${entry.changedPaths.join(',')} ${(entry.wallMs / 1000).toFixed(0)}s`);
       } finally {
+        const moduleDraft = activeDraft;
+        activeDraft = undefined;
+        await moduleDraft?.close();
         // Preserve the translated implementation before restoring the shared
         // target skeleton. Always attempt rollback even when snapshotting
         // fails, because a dirty workspace must never reach the next module.
@@ -1370,6 +1391,8 @@ try {
                 ...(mismatches.length ? { error: `rollback baseline mismatch: ${mismatches.join('; ')}` } : {}),
               };
               if (!entry.rollback.restored) throw new Error(entry.rollback.error ?? `rollback returned ${rolledBack.run.status}`);
+              const contractTests = await moduleDraft?.rollback(entry.snapshot?.directory);
+              if (contractTests?.length) entry.rollback.contractTests = contractTests;
               if (!snapshotFailure) console.log(`    ↩ 已保存 snapshot，模块已恢复骨架（${entry.snapshot?.directory}）`);
             } catch (error) {
               const description = error instanceof Error ? error.message : String(error);

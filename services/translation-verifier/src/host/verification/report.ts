@@ -177,7 +177,22 @@ function parseIssue(value: unknown):
   if (typeof description !== "string" || description.trim().length === 0) {
     return { problem: "The final report issue needs a concrete description." };
   }
-  return { issue: { kind, description: description.trim() } };
+  const sourcePath = record.sourcePath;
+  if (sourcePath !== undefined && (typeof sourcePath !== "string" || !sourcePath ||
+      sourcePath.length > 1024 || /[:\\\0]/.test(sourcePath) || sourcePath.split("/").some(part => !part || part === "." || part === ".."))) {
+    return { problem: "issue.sourcePath must identify a project-relative production file." };
+  }
+  let reproduction: VerificationIssue["reproduction"];
+  if (record.reproduction !== undefined) {
+    const r = record.reproduction as Record<string, unknown> | null;
+    if (!r || !["testId", "input", "expected", "requirementQuote"].every(k => typeof r[k] === "string" && (r[k] as string).trim())
+      || r.requirementFile !== undefined && typeof r.requirementFile !== "string") {
+      return { problem: "issue.reproduction needs testId, input (including options), expected and requirementQuote." };
+    }
+    reproduction = { testId: (r.testId as string).trim(), input: (r.input as string).trim(), expected: (r.expected as string).trim(),
+      requirementQuote: (r.requirementQuote as string).trim(), ...(typeof r.requirementFile === "string" ? { requirementFile: r.requirementFile } : {}) };
+  }
+  return { issue: { kind, description: description.trim(), ...(typeof sourcePath === "string" ? { sourcePath } : {}), ...(reproduction ? { reproduction } : {}) } };
 }
 
 function parseAffectedTargets(value: unknown):
@@ -225,7 +240,7 @@ export function acceptedResult(
 /** The public issue kind follows the accepted verdict, never the model's self-description. */
 function acceptedIssue(report: FinalReportClaim): { issue?: VerificationIssue } {
   if (report.verdict === "bug-found" && report.issue) {
-    return { issue: { kind: "translation", description: report.issue.description } };
+    return { issue: { ...report.issue, kind: "translation" } };
   }
   if (report.verdict === "uncertain" && report.issue) {
     return { issue: { kind: "unknown", description: report.issue.description } };

@@ -1,5 +1,14 @@
 # completion
 
+## test-authoring
+
+```text
+Before writing or changing any assertion, write a short evidence note in the test source specifying the public entry point, concrete inputs, explicitly supplied options (or none), expected observable outcome, and the exact supporting passage with its source location. Cover every asserted detail, including whitespace, newlines, comments, order, exception type, and return structure. Use the declared requirement, public contract, or authorized source reference as appropriate to the mode. The target implementation and its output can help diagnose a test, but cannot establish the expected result.
+When the evidence guarantees only a property, assert that property. A documented example supports its exact result only for the same public entry point, inputs, and explicit options. A different call needs its own evidence.
+Every retained test must have a passing path when its documented expectation is satisfied. Attach diagnostic values to the relevant assertion's failure message. Keep exploratory output out of the defect list.
+If evidence conflicts or an expectation would require a guess, record the missing or contradictory evidence for clarification. Leave the unsupported assertion out and continue the supported tests.
+```
+
 ## instructions
 
 ```text

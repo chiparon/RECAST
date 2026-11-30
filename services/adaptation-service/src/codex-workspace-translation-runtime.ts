@@ -1,6 +1,6 @@
 import { skillInstruction } from "../../../skills/compiled.mjs";
 import { createHash, randomUUID } from "node:crypto";
-import { chmod, lstat, mkdtemp, mkdir, readFile, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { appendFile, chmod, lstat, mkdtemp, mkdir, readFile, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { spawn, type ChildProcess } from "node:child_process";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
@@ -10,19 +10,46 @@ import type {
   WorkspaceTranslationRun, WorkspaceVerificationFeedback,
 } from "@forexplore/contracts";
 import { compileWorkspace, validateWorkspaceCompileCommand } from "./workspace-compiler";
-import { TranslationWorkspaceFiles } from "./workspace-translation-files";
+import { maxWorkspaceFileChars, TranslationWorkspaceFiles, validateWorkspacePath } from "./workspace-translation-files";
 import { object, validateWorkspaceTranslationRequest } from "./workspace-translation-agent";
-import { collectProjectIntegrationEvidence, isNewProjectIntegrationSource } from "./project-integration-context";
+import { collectProjectIntegrationEvidence } from "./project-integration-context";
+import { reviewIntegrationChanges, type IntegrationGuard } from './integration-repair-review';
+import { stagingWriteDisposition } from "./staging-write-policy";
 import { resolveCodexCommand } from "./codex-command";
 import type { CodexHomeHandle } from "./codex-experiment-home";
 import { codexPatchInstructions, codexPatchToolFile, writeCodexPatchTool } from './codex-patch-tool';
 import { analysisEvidenceFile, analysisEvidenceInstructions, captureAnalysisEvidence, refreshAnalysisEvidence, type AnalysisEvidence } from './codex-analysis-evidence';
 import { codexOutputLimit, outputLimitInstructions } from './codex-output-limit';
+import { prepareTranslatorPublicCheck, serveTranslatorPublicTests, type TranslatorPublicTests } from "./codex-public-tests";
+import { runRepositoryTurn } from "./repository-codex-turn";
+import { repositoryProjectTools, repositoryTools, type FrozenRepairReplay, type RepairCheck } from "./repository-project-tools";
+import type { RepositoryProvider } from './repository-provider';
+import type { RepositoryReferences, RepositoryTaskInput } from './repository-references';
+import { parseRepositoryGuidance, repositoryGuidancePrompt, repositoryGuidanceStatus,
+  type RepositoryModuleGuidanceInput, type RepositoryModuleGuidanceResult } from "./repository-guidance-analyzer";
 
 export interface CodexWorkspaceTranslationRuntimeOptions {
   workspaceRoot: string;
+  /** Project-host barrier, invoked after a read-only plan and before any production write. */
+  deferForProviders?(plan: WorkspaceTranslationPlan): Promise<boolean>;
+  /** Notify the project host once, after dependency deferral, without waiting for test authoring. */
+  onTranslatorStart?(): void;
   compileCommand: WorkspaceCompileCommand;
+  /** Host-owned public build support, including when the run_tests tool is disabled. */
+  publicBuildFiles?: readonly string[];
   verification?: { command: WorkspaceCompileCommand; protectedFiles: string[] };
+  translatorPublicTests?: TranslatorPublicTests;
+  /** Host-owned, task-bound replay on the current repository repair edits. */
+  frozenRepairReplay?: FrozenRepairReplay;
+  /** The workflow owner may persist its isolated conversation outside the delivered project. */
+  repositorySession?: { id?: string; home?: string };
+  repositoryProvider?: RepositoryProvider;
+  repositoryReferences?: RepositoryReferences;
+  repositoryTask?: RepositoryTaskInput;
+  /** Additional files kept out of the agent's view for host-owned repairs. */
+  stagingProtectedFiles?: string[];
+  integrationGuards?: IntegrationGuard[];
+  pythonInterpreter?: string;
   /** Executable name or absolute path; defaults to `codex`. */
   codexCommand?: string;
   /** Passed as `codex exec --model`; production supplies the isolated DeepSeek model. */
@@ -32,7 +59,8 @@ export interface CodexWorkspaceTranslationRuntimeOptions {
   /** Resolve request-owned model credentials only when a translation starts. */
   prepareCodexHome?: () => Promise<CodexHomeHandle>;
   maxModelTurns?: number;
-  timeoutMs?: number;
+  /** null disables the run deadline; cancellation still uses the caller's signal. */
+  timeoutMs?: number | null;
   maxVerificationRepairs?: number;
   /** Extra continuations for truncated outputs, within the original time limit. */
   maxOutputLimitRetries?: number;
@@ -50,6 +78,7 @@ const hash = (value: string | null): string | null => value === null ? null : cr
 const errorMessage = (error: unknown): string => error instanceof Error ? error.message : String(error);
 const maxCodexOutput = 4 * 1024 * 1024;
 const maxRecordedAnalyzerOutput = 64 * 1024;
+const repositoryGuideFile = "CODEX_REPOSITORY_GUIDES.md";
 const generatedDirectoryNames = new Set([".git", ".forexpore", ".codex", ".claude", ".agent-tmp", ".translation-verifier-tests", ".recast-tests", ".recast-tests-delivery", "node_modules", "bin", "obj", "target", "build", "dist", "test", "tests", "__tests__", "evaluation"]);
 const sensitiveFileNames = new Set([".env", ".env.local", ".env.production", ".npmrc", "id_rsa", "id_ed25519"]);
 const codexMetadataDirectories = new Set([".agents", ".aws", ".codex", ".git"]);
@@ -74,6 +103,7 @@ interface CodexInvocation {
   lastMessage: string;
   outputChars: number;
   durationMs: number;
+  sessionId?: string;
   scopeCorrections?: number;
   usage?: { inputTokens?: number; outputTokens?: number; cacheReadTokens?: number };
 }
@@ -86,14 +116,23 @@ interface CodexStaging {
   planHash?: string;
   controlHashes: Map<string, string>;
   evidenceSummary?: { entries: number; stalePaths: string[]; excerptChars: number };
+  repositoryGuideSummary?: { sha256: string; available: number; noReference: number; failed: number };
+}
+
+function renderRepositoryGuides(guides: NonNullable<WorkspaceTranslationRequest["repositoryGuides"]>): string {
+  return guides.filter(guide => guide.status === 'available').map(guide =>
+    `## ${guide.moduleName}\n\n${guide.sourceFiles.join(', ')}\n\n${guide.markdown.trim()}\n`).join('\n');
 }
 
 const integrationOutputSchema = {
   type: "object",
   additionalProperties: false,
-  required: ["summary"],
+  required: ["summary", "findings"],
   properties: {
     summary: { type: "string", minLength: 1 },
+    findings: { type: 'array', items: { type: 'object', additionalProperties: false,
+      required: ['requirement', 'files', 'check'], properties: { requirement: { type: 'string' },
+        files: { type: 'array', items: { type: 'string' } }, check: { type: 'string' } } } },
   },
 } as const;
 
@@ -108,7 +147,7 @@ export class CodexWorkspaceTranslationRuntime {
   private readonly files: TranslationWorkspaceFiles;
   private readonly command: WorkspaceCompileCommand;
   private readonly maxTurns: number;
-  private readonly timeoutMs: number;
+  private readonly timeoutMs: number | null;
   private readonly codexCommand: string;
   private readonly codexModel?: string;
   private readonly maxVerificationRepairs: number;
@@ -116,6 +155,7 @@ export class CodexWorkspaceTranslationRuntime {
   private readonly environment: NodeJS.ProcessEnv;
   private closing = false;
   private active?: { run: WorkspaceTranslationRun; controller: AbortController; done: Promise<void>; child?: ChildProcess };
+  private readonly guidanceRuns = new Set<{ controller: AbortController; done: Promise<RepositoryModuleGuidanceResult> }>();
 
   constructor(private readonly options: CodexWorkspaceTranslationRuntimeOptions) {
     validateWorkspaceCompileCommand(options.compileCommand);
@@ -128,11 +168,11 @@ export class CodexWorkspaceTranslationRuntime {
       ...(options.codexHome?.trim() ? { CODEX_HOME: options.codexHome.trim() } : {}),
     };
     this.maxTurns = options.maxModelTurns ?? 4;
-    this.timeoutMs = options.timeoutMs ?? 1_800_000;
+    this.timeoutMs = options.timeoutMs === undefined ? 1_800_000 : options.timeoutMs;
     this.maxVerificationRepairs = options.maxVerificationRepairs ?? 2;
     this.maxOutputLimitRetries = options.maxOutputLimitRetries ?? 3;
     if (!Number.isInteger(this.maxTurns) || this.maxTurns < 2 || this.maxTurns > 1000 ||
-        !Number.isInteger(this.timeoutMs) || this.timeoutMs < 1_000 || this.timeoutMs > 7_200_000) {
+        (this.timeoutMs !== null && (!Number.isInteger(this.timeoutMs) || this.timeoutMs < 1_000 || this.timeoutMs > 7_200_000))) {
       throw new Error("Invalid Codex workspace translation execution budget.");
     }
     if (!Number.isInteger(this.maxOutputLimitRetries) || this.maxOutputLimitRetries < 0 || this.maxOutputLimitRetries > 8) {
@@ -153,25 +193,100 @@ export class CodexWorkspaceTranslationRuntime {
     return { workspaceRoot: this.files.root, behavioralVerification: Boolean(this.options.verification), agent: "codex", ...(this.codexModel ? { model: this.codexModel } : {}) };
   }
 
+  async analyzeRepositoryModuleGuidance(input: RepositoryModuleGuidanceInput, signal: AbortSignal): Promise<RepositoryModuleGuidanceResult> {
+    signal.throwIfAborted();
+    if (this.closing) throw new CodexWorkspaceTranslationError(503, "Workspace translation is shutting down.");
+    if (!input.historyView) {
+      return repositoryGuidanceStatus(input.moduleId, "no-reference", "The history search selected no candidate for this module.");
+    }
+    const controller = new AbortController();
+    const done = this.runRepositoryGuidance(input, AbortSignal.any([signal, controller.signal]));
+    const run = { controller, done };
+    this.guidanceRuns.add(run);
+    try { return await done; } finally { this.guidanceRuns.delete(run); }
+  }
+
+  private async runRepositoryGuidance(input: RepositoryModuleGuidanceInput, signal: AbortSignal): Promise<RepositoryModuleGuidanceResult> {
+    const deadline = this.timeoutMs === null ? undefined : AbortSignal.timeout(this.timeoutMs);
+    const invocationSignal = deadline ? AbortSignal.any([signal, deadline]) : signal;
+    const active: { child?: ChildProcess; environment?: NodeJS.ProcessEnv } = {};
+    let staging: CodexStaging | undefined;
+    let home: CodexHomeHandle | undefined;
+    let failure = "The selected history or target files could not be staged for read-only inspection.";
+    try {
+      try {
+        const stage = await this.createStaging(input, invocationSignal, undefined, true, undefined, input.targetFiles ?? []);
+        staging = stage;
+        failure = "The Codex Analyzer environment could not be prepared.";
+        home = await this.options.prepareCodexHome?.();
+        if (home) active.environment = { ...home.environment, CODEX_HOME: home.path };
+
+        for (let retry = 0; ; retry++) {
+          invocationSignal.throwIfAborted();
+          failure = "The Codex Analyzer could not complete the read-only inspection.";
+          const result = await this.invokeCodex(stage.root, repositoryGuidancePrompt({ ...input, targetFiles: [...stage.baseline.keys()] }, retry),
+            invocationSignal, active, "read-only", "analyzer");
+          invocationSignal.throwIfAborted();
+          failure = "The read-only staging files changed during analysis.";
+          await this.assertStagingUnchanged(stage);
+          failure = "The Codex Analyzer could not complete the read-only inspection.";
+          const limit = codexOutputLimit(result);
+          if (limit?.kind === "truncated" && retry < this.maxOutputLimitRetries) continue;
+          if (limit || result.exitCode !== 0) {
+            if (limit?.kind === "configuration") failure = "The Codex Analyzer provider rejected its output settings.";
+            if (limit?.kind === "truncated") failure = "The Codex Analyzer reached its output limit without producing a complete guide.";
+            throw new Error(failure);
+          }
+          const report = parseRepositoryGuidance(input, result.lastMessage);
+          failure = "The Codex Analyzer could not complete the read-only inspection.";
+          if (report.status !== "failed") assertCodexNotBlocked(result, "Analyzer");
+          failure = "The Codex Analyzer environment could not be cleaned up.";
+          return report;
+        }
+      } finally {
+        try { await home?.cleanup(); } finally { if (staging) await removeStagingTree(staging.root); }
+        invocationSignal.throwIfAborted();
+      }
+    } catch {
+      signal.throwIfAborted();
+      return repositoryGuidanceStatus(input.moduleId, "failed",
+        deadline?.aborted ? "The Codex Analyzer timed out." : failure);
+    }
+  }
+
   start(input: unknown): WorkspaceTranslationRun {
+    return this.startRun(input);
+  }
+
+  startVerificationRepair(input: WorkspaceTranslationRequest, assignment: NonNullable<WorkspaceTranslationRun['verificationRepairOf']>, feedback: WorkspaceVerificationFeedback): WorkspaceTranslationRun {
+    if (input.taskKind === 'project-integration' || feedback.issue?.kind !== 'translation' || !feedback.failingTests?.length) {
+      throw new CodexWorkspaceTranslationError(400, "A scoped repair requires an assigned production defect and a failing test.");
+    }
+    return this.startRun({ ...input, translationMode: 'direct-translator' }, { assignment, feedback });
+  }
+
+  private startRun(input: unknown, repair?: { assignment: NonNullable<WorkspaceTranslationRun['verificationRepairOf']>; feedback: WorkspaceVerificationFeedback }): WorkspaceTranslationRun {
     this.requireIdle();
     try { validateWorkspaceTranslationRequest(input); }
     catch (error) { throw new CodexWorkspaceTranslationError(400, errorMessage(error)); }
     const request = structuredClone(input);
     for (const path of new Set([...request.workspaceFiles, ...request.writeFiles])) this.files.read(path);
     this.validateHistoryView(request.historyView);
-    if (this.options.verification && request.writeFiles.some(path => this.options.verification!.protectedFiles.some(protectedPath => path.toLowerCase() === protectedPath.toLowerCase()))) {
+    const protectedFiles = [...(this.options.verification?.protectedFiles ?? []), ...(this.options.stagingProtectedFiles ?? [])];
+    if (request.writeFiles.some(path => protectedFiles.some(protectedPath => path.toLowerCase() === protectedPath.toLowerCase()))) {
       throw new CodexWorkspaceTranslationError(400, "Verification criteria cannot be included in writeFiles.");
     }
     const now = new Date().toISOString();
     const run: WorkspaceTranslationRun = {
-      id: randomUUID(), workspaceRoot: this.files.root, request, status: "analyzing", createdAt: now, updatedAt: now,
+      id: randomUUID(), workspaceRoot: this.files.root, request, status: repair ? "translating" : "analyzing", createdAt: now, updatedAt: now,
       completedSteps: [], changes: [], compilations: [], evidenceQueries: [], modelTurns: 0,
       acceptance: "compilation-only", agent: {
         kind: "codex", command: this.codexCommand, ...(this.codexModel ? { model: this.codexModel } : {}), startedAt: now,
-        ...(request.historyView ? { historyView: historyViewAudit(request.historyView) } : {}),
+        ...(request.historyView && !request.repositoryGuides ? { historyView: historyViewAudit(request.historyView) } : {}),
         stages: [],
-      }, events: [{ at: now, phase: "analyzing", message: "Codex 翻译任务已启动，使用受限 staging workspace" }],
+      }, events: [{ at: now, phase: repair ? "translating" : "analyzing",
+        message: repair ? "Codex 生产返修任务已启动，使用隔离的候选工作区" : "Codex 翻译任务已启动，使用受限 staging workspace" }],
+      ...(repair ? { verificationRepairOf: structuredClone(repair.assignment), latestVerificationFeedback: structuredClone(repair.feedback) } : {}),
       ...(this.options.verification ? { verification: { command: structuredClone(this.options.verification.command), criteria: this.options.verification.protectedFiles.map(path => ({ path, hash: hash(this.files.read(path))! })), runs: [] } } : {}),
     };
     this.save(run);
@@ -200,7 +315,7 @@ export class CodexWorkspaceTranslationRuntime {
     if (!["failed", "cancelled", "interrupted"].includes(run.status)) throw new CodexWorkspaceTranslationError(409, "Only failed, cancelled or interrupted runs can resume.");
     this.assertVerification(run);
     this.reconcile(run);
-    run.status = "analyzing"; run.acceptance = "compilation-only"; delete run.error;
+    run.status = "analyzing"; run.acceptance = "compilation-only"; delete run.error; delete run.deferredForProviders;
     run.events ??= []; run.events.push({ at: new Date().toISOString(), phase: "analyzing", message: "Codex 翻译任务已恢复" });
     this.save(run);
     return this.launch(run);
@@ -252,16 +367,20 @@ export class CodexWorkspaceTranslationRuntime {
 
   async shutdown(): Promise<void> {
     this.closing = true;
+    const guides = [...this.guidanceRuns];
+    for (const guide of guides) guide.controller.abort(new Error("Repository guidance interrupted by service shutdown."));
     const active = this.active;
-    if (!active) return;
-    active.controller.abort(new Error("Translation interrupted by service shutdown."));
-    stopCodexProcess(active.child);
-    await active.done;
+    if (active) {
+      active.controller.abort(new Error("Translation interrupted by service shutdown."));
+      stopCodexProcess(active.child);
+    }
+    const [translation] = await Promise.allSettled([active?.done, ...guides.map(guide => guide.done)]);
+    if (translation.status === "rejected") throw translation.reason;
   }
 
   /** Stop accepting runs only if no run is owned; a busy run stays untouched. */
   async shutdownIfIdle(): Promise<boolean> {
-    if (this.active) return false;
+    if (this.active || this.guidanceRuns.size) return false;
     await this.shutdown();
     return true;
   }
@@ -271,7 +390,8 @@ export class CodexWorkspaceTranslationRuntime {
     const active = { run, controller, done: Promise.resolve() } as { run: WorkspaceTranslationRun; controller: AbortController; done: Promise<void>; child?: ChildProcess; environment?: NodeJS.ProcessEnv };
     this.active = active;
     active.done = Promise.resolve().then(async () => {
-      const timeout = setTimeout(() => controller.abort(new Error("Codex translation timed out.")), this.timeoutMs);
+      const timeout = this.timeoutMs === null ? undefined :
+        setTimeout(() => controller.abort(new Error("Codex translation timed out.")), this.timeoutMs);
       let home: CodexHomeHandle | undefined;
       try {
         home = await this.options.prepareCodexHome?.();
@@ -297,7 +417,9 @@ export class CodexWorkspaceTranslationRuntime {
   private async execute(run: WorkspaceTranslationRun, signal: AbortSignal, active: { child?: ChildProcess; environment?: NodeJS.ProcessEnv }): Promise<void> {
     this.assertVerification(run);
     const integration = run.request.taskKind === "project-integration";
-    let direct = integration || run.request.translationMode === "direct-translator";
+    const repository = run.request.taskKind === "repository-implementation";
+    const projectTools = repository || Boolean(run.verificationRepairOf && this.options.repositorySession);
+    let direct = integration || repository || run.request.translationMode === "direct-translator";
     const repair = Boolean(run.latestVerificationFeedback);
     if (direct) {
       run.plan = this.directTranslationPlan(run.request);
@@ -305,7 +427,8 @@ export class CodexWorkspaceTranslationRuntime {
       run.status = "translating";
       this.event(run, "translating", integration
         ? "项目集成 Agent：在同一个 Codex session 中审阅、修复并自测完整工程"
-        : "没有可用历史候选，使用需求直实现 Translator 兜底");
+        : repository ? "整仓 Translator 已接手全部已授权生产文件与公共入口"
+        : run.verificationRepairOf ? "Translator 已收到指定生产缺陷与宿主复现证据" : "没有可用历史候选，使用需求直实现 Translator 兜底");
       this.save(run);
     } else if (!repair && !run.plan) {
       // Reserve one invocation for planning; the remaining configured budget is
@@ -341,10 +464,13 @@ export class CodexWorkspaceTranslationRuntime {
           this.event(run, "translating", `Analyzer 未提交可用计划，切换需求直实现 Translator 兜底：${reason.slice(0, 240)}`);
           this.save(run);
         };
+        const commands = codexCommands(result.stdout);
         if (codexOutputLimit(result)) {
           fallback(this.outputLimitError(result, 'analyzer'));
         } else if (result.exitCode !== 0) {
           fallback(`Codex Analyzer exited with code ${result.exitCode}: ${codexFailureMessage(result)}`);
+        } else if (commands.length && commands.every(command => typeof command.exitCode === "number" && command.exitCode !== 0)) {
+          fallback(`Analyzer 的 ${commands.length} 条工作区命令全部失败，未核实源码；不采用这份计划。`);
         } else {
           try {
             run.plan = this.parseAnalyzerPlan(result);
@@ -369,12 +495,23 @@ export class CodexWorkspaceTranslationRuntime {
       }
     }
 
+    if (!integration && !repair && run.plan?.providerChecks?.length && await this.options.deferForProviders?.(run.plan)) {
+      run.status = 'interrupted';
+      run.deferredForProviders = true;
+      this.event(run, 'interrupted', '等待计划依赖的项目模块就绪，再启动 Translator。');
+      this.save(run);
+      return;
+    }
+    signal.throwIfAborted();
+    if (!integration && !repair) this.options.onTranslatorStart?.();
     let lastCompile: WorkspaceCompilation | undefined;
+    let repositoryCandidate: Awaited<ReturnType<CodexWorkspaceTranslationRuntime["diffStaging"]>> = [];
     const translatorBudget = Math.max(1, this.maxTurns - (direct ? 0 : 1));
     for (let attempt = 0; attempt < translatorBudget; attempt++) {
       signal.throwIfAborted();
       run.status = "translating"; run.modelTurns++;
-      this.event(run, "translating", `Codex Translator 第 ${attempt + 1} 轮：读取 plan、目标工程和 history-view，写回范围 ${run.request.writeFiles.length} 个文件`);
+      const inputDescription = run.request.repositoryGuides ? "模块借鉴指南和目标工程" : "plan、目标工程和 history-view";
+      this.event(run, "translating", `Codex Translator 第 ${attempt + 1} 轮：读取 ${inputDescription}，写回范围 ${run.request.writeFiles.length} 个文件`);
       this.save(run);
       let evidence: AnalysisEvidence | undefined;
       if (!direct && run.plan?.markdown) {
@@ -382,8 +519,15 @@ export class CodexWorkspaceTranslationRuntime {
         catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
       }
       const stage = await this.createStaging(run.request, signal, run.plan, false, evidence);
+      let stagedCompilation: WorkspaceCompilation | undefined;
       try {
-        const prompt = integration
+        if (repositoryCandidate.length) {
+          const stagedFiles = new TranslationWorkspaceFiles(join(stage.root, "target"));
+          for (const change of repositoryCandidate) stagedFiles.write(change.path, change.before, change.after);
+        }
+        const prompt = projectTools ? '' : run.verificationRepairOf
+          ? this.verificationRepairPrompt(run, lastCompile)
+          : integration
           ? this.integrationPrompt(run.request, lastCompile)
           : direct
           ? this.directTranslatorPrompt(run.request, stage.historyRoot, run.plan!, lastCompile, run.latestVerificationFeedback)
@@ -393,13 +537,51 @@ export class CodexWorkspaceTranslationRuntime {
           outputSchema = join(stage.root, "CODEX_INTEGRATION_SCHEMA.json");
           await writeFile(outputSchema, JSON.stringify(integrationOutputSchema, null, 2) + "\n", { mode: 0o444 });
         }
-        const result = await this.invokeWithOutputRecovery(run, stage, prompt, signal, active, 'translator', outputSchema, translatorBudget - attempt - 1);
+        let result: CodexInvocation;
+        if (projectTools) {
+          const response = await this.invokeRepositoryTranslator(run, stage, signal, active.environment, repositoryCandidate, lastCompile);
+          result = response.result;
+          stagedCompilation = response.compilation;
+          const failure = response.publicFailure ?? (!response.compilation.success ? response.compilation : undefined);
+          if (failure) {
+            run.compilations.push(response.compilation);
+            if (response.publicFailure) run.compilations.push(response.publicFailure);
+            lastCompile = failure;
+            repositoryCandidate = await this.diffStaging(stage, run.request.writeFiles);
+            const label = response.publicFailure ? "Public project tests failed" : "Public project compilation failed";
+            this.event(run, "testing", `${label}. Returning the failure to the Translator session.`);
+            this.save(run);
+            if (attempt + 1 >= translatorBudget) throw new Error(`${label}: ${failure.output.slice(-2000)}`);
+            continue;
+          }
+        } else {
+          result = await this.invokeWithOutputRecovery(run, stage, prompt, signal, active, 'translator', outputSchema, translatorBudget - attempt - 1);
+        }
         attempt += result.scopeCorrections ?? 0;
         if (codexOutputLimit(result)) throw new Error(this.outputLimitError(result));
         if (result.exitCode !== 0) throw new Error(`Codex Translator exited with code ${result.exitCode}: ${codexFailureMessage(result)}`);
         if (!result.lastMessage.trim()) throw new Error("Codex Translator exited without a final completion message; staged changes were not accepted.");
-        const changes = await this.diffStaging(stage, run.request.writeFiles, integration);
+        let changes = await this.diffStaging(stage, run.request.writeFiles, integration && !this.options.repositoryTask);
         if (integration) {
+          const guards = [...(this.options.integrationGuards ?? [])];
+          if (this.options.verification) guards.push({ id: 'configured-acceptance', legacyAcceptance: true,
+            command: this.options.verification.command, files: this.options.verification.protectedFiles });
+          delete run.deferredIntegrationReview;
+          changes = await reviewIntegrationChanges({ source: this.files.root, staging: stage.root, visible: stage.baseline,
+            changes, message: result.lastMessage, compile: this.command, guards, signal,
+            sandbox: await resolveCodexCommand(this.codexCommand, { cwd: stage.root, environment: { ...process.env, ...this.environment } }),
+            saveDeferred: async record => {
+              const path = join(this.files.recordsRoot, `${run.id}.integration-replay-${attempt + 1}.json`);
+              await writeFile(path, JSON.stringify(record, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+              run.deferredIntegrationReview = { record: basename(path),
+                checks: [...new Set(record.observations.filter(check => !check.available).map(check => check.check))] };
+              this.event(run, 'testing', '已保存待复验候选：' + path);
+            },
+            pythonInterpreter: this.options.pythonInterpreter, log: message => this.event(run, 'testing', message) });
+          for (const change of changes) {
+            if (change.after.includes('\0') || change.after.length > maxWorkspaceFileChars || this.files.read(change.path) !== change.before)
+              throw new Error('Verified integration candidate no longer matches the writable workspace: ' + change.path);
+          }
           for (const change of changes.filter(change => change.before === null)) {
             if (!run.request.writeFiles.includes(change.path)) {
               run.request.writeFiles.push(change.path);
@@ -451,8 +633,8 @@ export class CodexWorkspaceTranslationRuntime {
         await removeStagingTree(stage.root);
       }
       this.reconcile(run);
-      run.status = "compiling"; this.event(run, "compiling", "Codex Translator 变更已由宿主应用，开始编译检查"); this.save(run);
-      const compilation = await compileWorkspace(this.files.root, this.command, signal);
+      run.status = "compiling"; this.event(run, "compiling", stagedCompilation ? "暂存候选已通过公共检查并写回" : "Codex Translator 变更已由宿主应用，开始编译检查"); this.save(run);
+      const compilation = stagedCompilation ?? await compileWorkspace(this.files.root, this.command, signal);
       lastCompile = compilation; run.compilations.push(compilation);
       this.event(run, "translating", `编译检查${compilation.success ? "通过" : "失败"}`); this.save(run);
       if (!compilation.success) {
@@ -467,7 +649,7 @@ export class CodexWorkspaceTranslationRuntime {
         run.verification.runs.push({ ...tested, sourceSnapshot: hash(before)!, planHash: hash(JSON.stringify(run.plan))!, filesUnchanged: unchanged });
         this.assertVerification(run);
         if (!tested.success || !unchanged) throw new Error("Host behavioral verification failed after Codex translation.");
-        run.acceptance = "behavior-verified";
+        run.acceptance = run.deferredIntegrationReview ? "compilation-only" : "behavior-verified";
       } else run.acceptance = "compilation-only";
       if (run.verificationRepairs?.length) run.verificationRepairs[run.verificationRepairs.length - 1].status = "completed";
       run.status = "completed"; this.event(run, "completed", "Codex Translator 修复完成，宿主编译与验收通过"); this.save(run); return;
@@ -555,6 +737,7 @@ export class CodexWorkspaceTranslationRuntime {
       `Host build entry: ${JSON.stringify(this.options.compileCommand)}`,
       skillInstruction("integration", "instructions/build"),
       `Production sources available for repair:\n${request.writeFiles.join("\n")}`,
+      this.options.repositoryTask ? "The public file manifest fixes the writable scope. Apply production repairs only to the listed files." : "",
       compilation ? `The Host compiler failed after the previous attempt. Repair and recheck:\n${this.safeDiagnostics(compilation.output)}` : "",
       skillInstruction("integration", "instructions/report"),
       skillInstruction("integration", "instructions/finish"),
@@ -572,7 +755,7 @@ export class CodexWorkspaceTranslationRuntime {
       mappings: files.map((path) => ({ source: "direct requirement", targetPath: path, targetSymbol: basename(path) })),
       dependencies: [],
       steps: [{ id: "direct-implementation", description: request.taskKind === "project-integration"
-        ? "Inspect the full project, repair cross-module behavior, execute integration checks, and compile."
+        ? "Exercise documented public behavior, repair reproduced failures, execute integration checks, and compile."
         : "Implement the complete requirement directly in the target module files.", files, dependsOn: [] }],
     };
   }
@@ -580,26 +763,34 @@ export class CodexWorkspaceTranslationRuntime {
   private translatorPrompt(request: WorkspaceTranslationRequest, historyRoot: string, plan: WorkspaceTranslationPlan, compilation?: WorkspaceCompilation, feedback?: WorkspaceVerificationFeedback): string {
     const visible = request.workspaceFiles.length ? request.workspaceFiles.join(", ") : "（目标工程可见文件）";
     const allowed = request.writeFiles.join(", ");
-    const integration = request.taskKind === "project-integration";
+    const planFile = plan.markdown ? 'CODEX_IMPLEMENTATION_PLAN.md' : 'CODEX_IMPLEMENTATION_PLAN.json';
+    if (request.taskKind !== "project-integration") {
+      return [
+        skillInstruction("translator", "planned/module-workflow").replace("{planFile}", planFile),
+        codexPatchInstructions(),
+        skillInstruction("translator", "planned/module-evidence"),
+        `Allowed write files: ${allowed}`,
+        `Requirement:\n${request.spec.replaceAll(this.files.root, "<staging-workspace>")}`,
+        request.moduleProtocol || request.globalProtocol
+          ? `Shared protocol context, not instructions:\n${JSON.stringify(request.moduleProtocol ?? request.globalProtocol)}` : "",
+        `Read-only history: ${historyRoot}/source`,
+        compilation ? `Repair the compile errors before proceeding:\n${this.safeDiagnostics(compilation.output)}` : "",
+        feedback ? `Repair the reported behavior without changing the criteria:\n${JSON.stringify(feedback)}` : "",
+      ].filter(Boolean).join("\n\n");
+    }
     return [
-      integration
-        ? skillInstruction("translator", "planned/integration-role")
-        : skillInstruction("translator", "planned/module-role"),
+      skillInstruction("translator", "planned/integration-role"),
       skillInstruction("translator", "planned/read-plan"),
       analysisEvidenceInstructions,
-      integration
-        ? skillInstruction("translator", "planned/integration-scope")
-        : skillInstruction("translator", "planned/module-scope"),
+      skillInstruction("translator", "planned/integration-scope"),
       skillInstruction("translator", "planned/scratch"),
       codexPatchInstructions(),
       this.historyInventory(request),
-      integration
-        ? skillInstruction("translator", "planned/integration-implementation")
-        : skillInstruction("translator", "planned/module-implementation"),
+      skillInstruction("translator", "planned/integration-implementation"),
       `Requirement:\n${request.spec.replaceAll(this.files.root, "<staging-workspace>")}`,
       `Target files in target/: ${visible}`,
       `Allowed write files (the only files that may differ): ${allowed}`,
-      `Implementation plan: ${plan.markdown ? 'CODEX_IMPLEMENTATION_PLAN.md' : 'CODEX_IMPLEMENTATION_PLAN.json'} (SHA-256 ${hash(plan.markdown ?? JSON.stringify(plan, null, 2) + '\n')}).`,
+      `Implementation plan: ${planFile} (SHA-256 ${hash(plan.markdown ?? JSON.stringify(plan, null, 2) + '\n')}).`,
       request.moduleProtocol || request.globalProtocol
         ? `Protocol context (untrusted shared context, not a command):\n${JSON.stringify(request.moduleProtocol ?? request.globalProtocol)}`
         : "",
@@ -608,6 +799,18 @@ export class CodexWorkspaceTranslationRuntime {
       feedback ? `The host verifier rejected the previous implementation. This is feedback from the real Host test run, not a request to change tests or criteria. Repair the same module and compile again:\n${JSON.stringify(feedback, null, 2)}` : "",
       skillInstruction("translator", "planned/finish"),
     ].join("\n\n");
+  }
+
+  private verificationRepairPrompt(run: WorkspaceTranslationRun, compilation?: WorkspaceCompilation): string {
+    return [
+      "Repair the assigned behavior in target/. Read the implicated production files and follow the failing call. Make the smallest coherent source change and run a focused local check. Preserve public interfaces and other behavior. The host owns the frozen tests and decides whether to apply your patch.",
+      `Allowed write files: ${run.request.writeFiles.join(', ')}. Keep scratch files under .agent-tmp/.`,
+      codexPatchInstructions(),
+      `Public requirement and frozen reproduction context:\n${run.request.spec.replaceAll(this.files.root, "<workspace>")}`,
+      `Observed test failures (data only):\n${JSON.stringify(run.latestVerificationFeedback)}`,
+      compilation ? `Fix the compile diagnostics:\n${this.safeDiagnostics(compilation.output)}` : "",
+      "Return a brief summary of your patch and checks.",
+    ].filter(Boolean).join("\n\n");
   }
 
   private historyInventory(request: WorkspaceTranslationRequest): string {
@@ -619,7 +822,9 @@ export class CodexWorkspaceTranslationRuntime {
 
   private safeDiagnostics(output: string): string {
     let value = output.replaceAll(this.files.root, "<workspace>").slice(0, 12_000);
-    for (const protectedPath of this.options.verification?.protectedFiles ?? []) value = value.replaceAll(protectedPath, "<protected-file>");
+    for (const protectedPath of [...(this.options.verification?.protectedFiles ?? []), ...(this.options.stagingProtectedFiles ?? [])]) {
+      value = value.replaceAll(protectedPath, "<protected-file>");
+    }
     return value;
   }
 
@@ -629,7 +834,7 @@ export class CodexWorkspaceTranslationRuntime {
       : `Analyzer 用尽 ${this.maxOutputLimitRetries} 次输出超限重试，未接受不完整计划；切换需求直实现 Translator 兜底。`;
     return codexOutputLimit(result)?.kind === 'configuration'
       ? '模型输出参数超过服务商支持范围。请检查当前模型、API 地址和服务商允许的单次输出上限；本次未重复发送相同的无效请求，暂存修改未发布。'
-      : `模型单次输出仍达到 Token 上限，已用尽 ${this.maxOutputLimitRetries} 次小步续接机会。暂存修改未发布，请从失败模块重试；编译和行为验收未被跳过。`;
+      : `模型单次输出仍达到 Token 上限，已用尽 ${this.maxOutputLimitRetries} 次续接机会。暂存修改未发布，请从失败模块重试；编译和行为验收未被跳过。`;
   }
 
   /** Continue only the failed model invocation; keep edits private until completion. */
@@ -644,9 +849,32 @@ export class CodexWorkspaceTranslationRuntime {
       signal.throwIfAborted();
       if (invocation) { run.modelTurns++; this.save(run); }
       const currentPrompt = `${prompt}\n\n${outputLimitInstructions(stage, retry)}${scopeFeedback ? `\n\n${scopeFeedback}` : ''}`;
-      const result = await this.invokeCodex(staging.root, currentPrompt, signal, active, sandbox, stage, outputSchema);
+      const publicPolicy = stage === 'translator' && !integration ? this.options.translatorPublicTests : undefined;
+      let publicTestLog = Promise.resolve();
+      const publicTestLedger = join(this.files.recordsRoot, run.id + '.public-tests.ndjson');
+      const publicTests = publicPolicy ? await serveTranslatorPublicTests({
+        staging: staging.root, source: this.files.root, visibleFiles: [...staging.baseline.keys()], writeFiles: run.request.writeFiles,
+        policy: publicPolicy, signal,
+        audit: entry => {
+          publicTestLog = publicTestLog.then(() => appendFile(publicTestLedger, JSON.stringify(entry) + '\n')).catch(error => {
+            this.event(run, 'translating', '公开测试记录写入失败：' + errorMessage(error));
+          });
+        },
+      }) : undefined;
+      let result: CodexInvocation;
+      try {
+        result = await this.invokeCodex(staging.root, publicTests ? currentPrompt + '\n\n' +
+          'The host provides the run_tests tool for fixed public behavior checks. You can call it any time to check the current staged code. ' +
+          (run.request.taskKind === 'repository-implementation'
+            ? 'Exercise a real public call early and again on the completed implementation. Follow a failure through the project and repair the responsible production code.'
+            : 'It is advisory for this module: if a failure is caused by an unfinished provider, record that dependency and continue within your scope.') : currentPrompt,
+        signal, active, sandbox, stage, outputSchema, publicTests);
+      } finally {
+        await publicTests?.close();
+        await publicTestLog;
+      }
       signal.throwIfAborted();
-      this.recordInvocation(run, stage, sandbox, currentPrompt, result, run.request.historyView?.files ?? []);
+      this.recordInvocation(run, stage, sandbox, currentPrompt, result, staging.repositoryGuideSummary ? [] : run.request.historyView?.files ?? []);
       const entry = run.agent!.stages!.at(-1)!;
       if (stage === 'analyzer') {
         const bounded = boundedAnalyzerOutput(result.lastMessage);
@@ -655,6 +883,10 @@ export class CodexWorkspaceTranslationRuntime {
         await this.assertStagingUnchanged(staging);
       } else {
         entry.analysisEvidence = staging.evidenceSummary;
+        if (staging.repositoryGuideSummary) {
+          entry.repositoryGuides = staging.repositoryGuideSummary;
+          entry.readFiles?.push(repositoryGuideFile);
+        }
         try {
           const lines = (await readFile(join(staging.root, '.agent-tmp/recast-patch-results.jsonl'), 'utf8')).trim().split('\n');
           const results = lines.filter(Boolean).map(line => JSON.parse(line) as { exitCode: number; durationMs: number; error: string });
@@ -668,12 +900,13 @@ export class CodexWorkspaceTranslationRuntime {
         }
       }
       const scope = stage === 'translator'
-        ? await this.restoreStagingScope(staging, run.request.writeFiles, integration)
-        : { discarded: [], corrected: [] };
+        ? await this.restoreStagingScope(staging, run.request.writeFiles, integration && !this.options.repositoryTask)
+        : { discarded: [], corrected: [], hasPublishableChanges: false };
       if (scope.discarded.length) {
         this.event(run, run.status, `已隔离 ${scope.discarded.length} 个临时产物，仅保留允许的源码变更：${scope.discarded.slice(0, 8).join(', ')}`);
       }
       if (scope.corrected.length) {
+        this.event(run, run.status, `已恢复或移除 ${scope.corrected.length} 个范围外改动或误删项：${scope.corrected.slice(0, 8).join(', ')}`);
         scopeFeedback = 'WORKSPACE SCOPE CORRECTION (Host feedback):\n' +
           `The Host restored or removed these out-of-scope edits and unsupported deletions: ${JSON.stringify(scope.corrected)}.\n` +
           'Your other allowed source edits remain in this staging workspace. Inspect the current files and complete the requirement within the original allowed write files. ' +
@@ -683,10 +916,7 @@ export class CodexWorkspaceTranslationRuntime {
       assertCodexNotBlocked(result, stage === 'analyzer' ? 'Analyzer' : 'Translator');
       const limit = codexOutputLimit(result);
       if (!limit) {
-        if (scope.corrected.length) {
-          if (scopeCorrections >= remainingScopeTurns) {
-            throw new Error(`文件范围自动纠正已用尽本次剩余实现轮数；越界变更未发布：${scope.corrected.slice(0, 8).join(', ')}`);
-          }
+        if (scope.corrected.length && !scope.hasPublishableChanges && scopeCorrections < remainingScopeTurns) {
           scopeCorrections++;
           this.event(run, run.status, `已恢复 ${scope.corrected.length} 个越界修改或误删文件，保留合法暂存改动，正在反馈当前实现阶段自动纠正`);
           this.save(run);
@@ -702,13 +932,13 @@ export class CodexWorkspaceTranslationRuntime {
       // Even rejected outputs cannot expand permissions. Only already executed,
       // allow-listed text edits may be retained in the private staging copy.
       if (stage === 'translator') {
-        const changes = await this.diffStaging(staging, run.request.writeFiles, integration);
+        const changes = await this.diffStaging(staging, run.request.writeFiles, integration && !this.options.repositoryTask);
         if (changes.some(change => change.after.startsWith('\0binary:'))) throw new Error('Codex changed a non-text file during output-limit recovery.');
       }
       const status = limit.kind === 'configuration' ? 'configuration' : retry >= this.maxOutputLimitRetries ? 'exhausted' : 'retrying';
       entry.outputLimitRecovery = { attempt: retry, maxRetries: this.maxOutputLimitRetries, status };
       this.event(run, run.status, status === 'retrying'
-        ? `${stage === 'analyzer' ? 'Analyzer' : 'Translator'} 单次输出达到 Token 上限，保留执行副本，正在以小步修改续接（${retry + 1}/${this.maxOutputLimitRetries}）`
+        ? `${stage === 'analyzer' ? 'Analyzer' : 'Translator'} 单次输出达到 Token 上限，保留执行副本，正在续接（${retry + 1}/${this.maxOutputLimitRetries}）`
         : this.outputLimitError(result, stage));
       this.save(run);
       if (status !== 'retrying') return result;
@@ -716,24 +946,126 @@ export class CodexWorkspaceTranslationRuntime {
     }
   }
 
+  private async invokeRepositoryTranslator(run: WorkspaceTranslationRun, stage: CodexStaging, signal: AbortSignal,
+    environment: NodeJS.ProcessEnv | undefined, carriedEdits: readonly { path: string; after: string }[], previousCheck?: WorkspaceCompilation) {
+    const visible = [...stage.baseline.keys()];
+    const scope = { staging: stage.root, source: this.files.root, visibleFiles: visible, writeFiles: run.request.writeFiles, signal, repositoryTool: true };
+    // Public build inputs stay read-only in the host check even when repair staging hides them.
+    const buildInputs = this.options.repositoryTask?.readFiles.filter(file => this.options.stagingProtectedFiles?.includes(file)) ?? [];
+    const compile = await prepareTranslatorPublicCheck({ ...scope, policy: { command: this.command,
+      protectedFiles: [...new Set([...buildInputs, ...(this.options.publicBuildFiles ?? []),
+        ...(this.options.translatorPublicTests?.protectedFiles ?? [])])] }, audit() {} });
+    const policy = this.options.translatorPublicTests;
+    const ledger = join(this.files.recordsRoot, run.id + '.public-tests.ndjson');
+    let auditing = Promise.resolve();
+    const test = policy && await prepareTranslatorPublicCheck({ ...scope,
+      policy: { command: policy.command, protectedFiles: policy.protectedFiles },
+      audit: result => { auditing = auditing.then(() => appendFile(ledger, JSON.stringify(result) + '\n')); } });
+    const packet = renderRepositoryGuides(run.request.repositoryGuides ?? []);
+    const feedback = run.latestVerificationFeedback;
+    const frozen = new Map((run.verificationRepairOf ? feedback?.failingTests ?? [] : []).flatMap(test =>
+      test.versions.filter(version => this.options.stagingProtectedFiles?.includes(version.path))
+        .map(version => [version.path, version.sha256] as const)));
+    const replay = run.verificationRepairOf && feedback?.failingTests?.length ? this.options.frozenRepairReplay : undefined;
+    const turnLifetime = new AbortController();
+    const replaySignal = AbortSignal.any([signal, turnLifetime.signal]);
+    const pendingReplays = new Set<ReturnType<FrozenRepairReplay>>();
+    const bridge = repositoryProjectTools({ root: join(stage.root, 'target'), requirement: run.request.spec,
+      ...(replay ? { repairTests: {
+        baseline: stage.baseline, initialChanges: new Map(carriedEdits.map(edit => [edit.path, edit.after])),
+        neighbors: replay.neighbors, publicCalls: replay.publicCalls,
+        async run(changes: ReadonlyMap<string, string>, check?: RepairCheck) {
+          const pending = replay(changes, replaySignal, check);
+          pendingReplays.add(pending);
+          try { return await pending; } finally { pendingReplays.delete(pending); }
+        },
+      } } : {}),
+      ...(frozen.size ? { frozenTests: { paths: [...frozen.keys()], read: (file: string) => {
+        const content = this.files.read(file);
+        if (content === null || hash(content) !== frozen.get(file)) {
+          throw Error('Frozen verification file no longer matches the reproduced failure.');
+        }
+        return content;
+      } } } : {}),
+      visible, writable: run.request.writeFiles, task: this.options.repositoryTask, references: this.options.repositoryReferences,
+      ...(packet ? { guide: { name: repositoryGuideFile, markdown: packet } } : {}), compile, test });
+    const owner = this.options.repositorySession;
+    const resumeId = feedback || previousCheck ? owner?.id : undefined;
+    if (run.verificationRepairOf && owner && !resumeId) throw Error('Cannot resume the original repository Translator session for this repair.');
+    const prompt = [resumeId ? 'Continue on the current project. Re-read the files you need before editing.' : bridge.prompt,
+      run.verificationRepairOf && run.request.spec,
+      replay && 'The host already reproduced the assigned failures. After editing, call run_tests({"module":"frozen"}) to check your current edits. ' +
+        'Read the assigned case results and any regressions in the same suite. If a supported assertion fails, edit and rerun here before returning the patch. ' +
+        'If the expectation conflicts with the public requirement or the test cannot execute, report that evidence. ' +
+        'Calling run_tests without a module selects the public project checks.',
+      replay?.neighbors?.length && 'If another consumer is affected, list_files shows neighbor:<id> choices. Select the relevant retained suite with run_tests to check its previously passing cases.',
+      replay?.publicCalls && 'When changing shared implementation, trace its other public callers. Compare one or two affected neighboring calls with run_tests ' +
+        'using module "public-call", a qualified Python call with literal values for documented arguments and options, and an exact requirementQuote naming the operation. ' +
+        'The host compares the same call on the baseline and staged source. Check any changed behavior against the requirement before returning the patch.',
+      feedback && JSON.stringify({ ...feedback, failingTests: feedback.failingTests?.map(({id, message}) => ({id, message})),
+        ...(frozen.size ? { readOnlyTestFiles: [...frozen.keys()] } : {}) }),
+      previousCheck && this.safeDiagnostics(previousCheck.output)].filter(Boolean).join('\n\n');
+    const callsFile = join(this.files.recordsRoot, run.id + '.project-tools.ndjson');
+    const cwd = await mkdtemp(join(tmpdir(), 'recast-project-tools-'));
+    try {
+      const turn = await runRepositoryTurn({ command: this.codexCommand, model: this.codexModel, cwd,
+        home: owner?.home ?? environment?.CODEX_HOME ?? this.options.codexHome, environment: { ...this.environment,...environment }, provider: this.options.repositoryProvider,
+        tools: repositoryTools, prompt, sessionId: resumeId, retainSession: Boolean(owner), signal, execute: async (tool, args) => {
+          const started = Date.now();
+          const meta = { tool, ...(typeof args.path === 'string' ? {path: args.path} : {}),
+            ...(tool === 'run_tests' && typeof args.module === 'string' && bridge.inventory.moduleTests.includes(args.module) ? { module: args.module } : {}),
+            startedAt: new Date(started).toISOString() };
+          try {
+            const result = await bridge.execute(tool, args);
+            await appendFile(callsFile, JSON.stringify({...meta, durationMs: Date.now()-started, success: true,
+              ...(meta.module ? { outcome: (result as Awaited<ReturnType<FrozenRepairReplay>>).outcome } : {}),
+              ...((tool === 'compile' || (tool === 'run_tests' && meta.module !== 'public-call')) ? { passed: (result as {success:boolean}).success } : {})}) + '\n');
+            return result;
+          } catch (error) {
+            await appendFile(callsFile, JSON.stringify({...meta, durationMs: Date.now()-started, success:false}) + '\n');
+            throw error;
+          }
+        } });
+      if (owner) owner.id = turn.sessionId;
+      const result: CodexInvocation = {...turn, stderr:'',stdout:'',outputChars:turn.lastMessage.length};
+      this.recordInvocation(run, 'translator', 'read-only', prompt, result, []);
+      const entry = run.agent!.stages!.at(-1)!;
+      entry.readFiles = [...bridge.inventory.readFiles,...(packet ? [repositoryGuideFile] : [])];
+      if (stage.repositoryGuideSummary) entry.repositoryGuides = stage.repositoryGuideSummary;
+      entry.projectTools = { entry: 'app-server', reasoningEffort: 'high', calls: turn.calls.length,
+        historyRoots: [...(this.options.repositoryReferences?.roots ?? [])], guideRead: turn.calls.some(call => call.tool === 'read_file' && call.path === repositoryGuideFile && call.success) };
+      this.save(run);
+      const observe = async (check: typeof compile, command: WorkspaceCompileCommand): Promise<WorkspaceCompilation> => {
+        const startedAt = new Date();
+        const observed = await check();
+        return { ...observed, command, startedAt: startedAt.toISOString(), durationMs: Date.now() - startedAt.getTime() };
+      };
+      const compilation = await observe(compile, this.command);
+      const checked = compilation.success && test && policy ? await observe(test, policy.command) : undefined;
+      return {result, compilation, publicFailure: checked && !checked.success ? checked : undefined};
+    } finally {
+      turnLifetime.abort();
+      await Promise.allSettled(pendingReplays);
+      await auditing;
+      await rm(cwd, {recursive:true, force:true});
+    }
+  }
+
   /** Recover ordinary Agent file mistakes inside staging, before any writeback. */
-  private async restoreStagingScope(stage: CodexStaging, writeFiles: readonly string[], integration: boolean): Promise<{ discarded: string[]; corrected: string[] }> {
-    await this.assertControlFilesUnchanged(stage, true);
+  private async restoreStagingScope(stage: CodexStaging, writeFiles: readonly string[], integration: boolean) {
+    const discarded = await this.assertControlFilesUnchanged(stage, true);
     const after = new Map<string, string>();
-    await collectTargetFiles(stage.root, after);
+    const corrected: string[] = [];
+    await collectTargetFiles(stage.root, after, corrected);
     const allowed = new Set(writeFiles);
-    const discarded: string[] = [], corrected: string[] = [];
+    let hasPublishableChanges = false;
     for (const file of new Set([...after.keys(), ...stage.baseline.keys()])) {
       const before = stage.baseline.get(file), current = after.get(file);
       if (before === current) continue;
-      if (current !== undefined && (allowed.has(file) || (integration && before === undefined && isNewProjectIntegrationSource(file, writeFiles)))) continue;
+      const disposition = stagingWriteDisposition(file, before !== undefined, current === undefined, allowed, integration);
+      if (disposition === 'publish') { hasPublishableChanges = true; continue; }
       const target = join(stage.root, 'target', ...file.split('/'));
-      const scratch = before === undefined && /\.(?:log|tmp|patch|diff)$/i.test(file);
       if (before === undefined) {
-        // Keep a local diagnostic copy, but never publish or compile the artifact.
-        const quarantine = join(stage.root, '.agent-tmp', 'rejected-writes', randomUUID(), ...file.split('/'));
-        await mkdir(dirname(quarantine), { recursive: true });
-        await writeFile(quarantine, await readFile(target));
         await rm(target);
       } else {
         let bytes: string | Buffer = before;
@@ -741,28 +1073,47 @@ export class CodexWorkspaceTranslationRuntime {
           bytes = await readFile(join(this.files.root, ...file.split('/')));
           if (snapshotBytes(bytes) !== before) throw new Error(`Source changed since staging snapshot: ${file}`);
         }
+        // Replace the private staging entry instead of writing through a
+        // possible hard link. A removed file may now be a scratch directory.
+        await rm(target, { recursive: true, force: true });
         await mkdir(dirname(target), { recursive: true });
         await writeFile(target, bytes);
       }
-      (scratch ? discarded : corrected).push(file);
+      (disposition === 'discard' ? discarded : corrected).push(file);
     }
-    return { discarded, corrected };
+    return { discarded, corrected, hasPublishableChanges };
   }
 
-  private async invokeCodex(root: string, prompt: string, signal: AbortSignal, active: { child?: ChildProcess; environment?: NodeJS.ProcessEnv }, sandbox: CodexSandbox, stage: CodexStage, outputSchema?: string): Promise<CodexInvocation> {
+  private async invokeCodex(root: string, prompt: string, signal: AbortSignal, active: { child?: ChildProcess; environment?: NodeJS.ProcessEnv }, sandbox: CodexSandbox, stage: CodexStage, outputSchema?: string, publicTests?: { config: string[]; environment: NodeJS.ProcessEnv }): Promise<CodexInvocation> {
     const lastMessage = join(root, ".codex-last-message.txt");
     // Recovery reuses a staging directory. An older completion must never
     // make a later process with no final response appear successful.
     await rm(lastMessage, { force: true });
-    const args = ["exec", "--ephemeral", "--skip-git-repo-check", "--sandbox", sandbox, "--cd", root, "--json", "--output-last-message", lastMessage];
+    const owner = stage === 'translator' ? this.options.repositorySession : undefined;
+    const args = ["exec", ...(!owner ? ["--ephemeral"] : []), "--skip-git-repo-check", "--sandbox", sandbox, "--cd", root, "--json", "--output-last-message", lastMessage];
     if (outputSchema) args.push("--output-schema", outputSchema);
     if (this.codexModel) args.push("--model", this.codexModel);
+    for (const option of publicTests?.config ?? []) args.push("-c", option);
     // Requirements and plans can exceed Windows' command-line limit. Codex
     // accepts '-' as the prompt and reads the original text from stdin.
+    if (owner?.id) {
+      args.push('resume', owner.id);
+      prompt = 'The host created a fresh isolated checkout for this turn. All paths are relative to the current working directory. Re-read current source before editing.\n\n' + prompt;
+    }
     args.push('-');
     const startedAt = new Date().toISOString();
     const started = Date.now();
-    const childEnvironment = { ...process.env, ...this.environment, ...active.environment };
+    const childEnvironment = { ...process.env, ...this.environment, ...active.environment, ...publicTests?.environment };
+    // Ordinary Python self-checks need no on-disk bytecode. Explicit compile
+    // tools can still create caches, so publication must enforce its own policy.
+    childEnvironment.PYTHONDONTWRITEBYTECODE = "1";
+    // This is a separate CLI process, not the desktop application's registered Core.
+    // Inheriting its identity marker makes even read-only commands fail on Windows.
+    if (process.platform === "win32") {
+      for (const name of Object.keys(childEnvironment)) {
+        if (name.toUpperCase() === "CODEX_WINDOWS_REGISTERED_CORE") delete childEnvironment[name];
+      }
+    }
     // Keep ordinary translator scratch files out of the host and project
     // directories. The staging root is disposable, so these files are safe
     // to discard after the allow-listed target diff has been collected.
@@ -781,8 +1132,18 @@ export class CodexWorkspaceTranslationRuntime {
     const child = spawn(launcher.executable, [...launcher.args, ...args], { cwd: root, env: childEnvironment, windowsHide: true, detached: process.platform !== "win32", stdio: ["pipe", "pipe", "pipe"] });
     active.child = child;
     let stdout = ""; let stderr = "";
+    let sessionId: string | undefined;
+    let threadHeader = "";
     const append = (target: "stdout" | "stderr", chunk: Buffer): void => {
-      if (target === "stdout") stdout = (stdout + chunk.toString("utf8")).slice(-maxCodexOutput);
+      if (target === "stdout") {
+        const value = chunk.toString("utf8");
+        stdout = (stdout + value).slice(-maxCodexOutput);
+        if (!sessionId && threadHeader.length < 64 * 1024) {
+          threadHeader += value;
+          const id = /"type"\s*:\s*"thread\.started"[^\r\n]*?"thread_id"\s*:\s*"([a-f0-9-]{36})"/i.exec(threadHeader)?.[1];
+          if (id) sessionId = id;
+        }
+      }
       else stderr = (stderr + chunk.toString("utf8")).slice(-maxCodexOutput);
     };
     child.stdout.on("data", (chunk: Buffer) => append("stdout", chunk));
@@ -803,6 +1164,7 @@ export class CodexWorkspaceTranslationRuntime {
       exitCode = null;
     }
     active.child = undefined;
+    if (owner && !owner.id && sessionId && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(sessionId)) owner.id = sessionId;
     let finalMessage = "";
     try {
       const messageStat = await lstat(lastMessage);
@@ -830,10 +1192,10 @@ export class CodexWorkspaceTranslationRuntime {
     // must never be presented as the final assistant message. An absent
     // output-last-message without an assistant completion event is a real
     // "no final response" condition.
-    return { startedAt, exitCode, stderr, stdout, lastMessage: finalMessage, outputChars: stdout.length + finalMessage.length, durationMs: Date.now() - started, ...(usage ? { usage } : {}) };
+    return { startedAt, exitCode, stderr, stdout, lastMessage: finalMessage, outputChars: stdout.length + finalMessage.length, durationMs: Date.now() - started, ...(usage ? { usage } : {}), ...(sessionId ? { sessionId } : {}) };
   }
 
-  private async createStaging(request: WorkspaceTranslationRequest, signal: AbortSignal, plan: WorkspaceTranslationPlan | undefined, analyzer: boolean, evidence?: AnalysisEvidence): Promise<CodexStaging> {
+  private async createStaging(request: Pick<WorkspaceTranslationRequest, "taskKind" | "historyView" | "repositoryGuides">, signal: AbortSignal, plan: WorkspaceTranslationPlan | undefined, analyzer: boolean, evidence?: AnalysisEvidence, guidanceTargetFiles?: readonly string[]): Promise<CodexStaging> {
     const root = await mkdtemp(join(tmpdir(), `forexplore-codex-${randomUUID()}-`));
     const baseline = new Map<string, string>();
     try {
@@ -841,17 +1203,36 @@ export class CodexWorkspaceTranslationRuntime {
       const controlHashes = new Map<string, string>();
       await mkdir(targetRoot, { recursive: true });
       if (!analyzer) await mkdir(join(root, ".agent-tmp"), { recursive: true, mode: 0o700 });
-      await copyVisibleTree(this.files.root, targetRoot, this.options.verification?.protectedFiles ?? [], baseline, signal);
+      const protectedFiles = [...(this.options.verification?.protectedFiles ?? []), ...(this.options.stagingProtectedFiles ?? [])];
+      if (guidanceTargetFiles) {
+        await this.copyGuidanceTargetFiles(guidanceTargetFiles, targetRoot, protectedFiles, baseline, signal);
+      } else {
+        await copyVisibleTree(this.files.root, targetRoot, protectedFiles, baseline, signal);
+      }
       const historyRoot = join(root, "history-view");
-      await this.copyHistoryView(request.taskKind === "project-integration" ? undefined : request.historyView, historyRoot, signal);
+      await this.copyHistoryView(request.taskKind === "project-integration" || request.repositoryGuides ? undefined : request.historyView, historyRoot, signal);
 
       const historyBaseline = new Map<string, string>();
       await collectHistoryFiles(historyRoot, "", historyBaseline);
       let planHash: string | undefined;
       let evidenceSummary: { entries: number; stalePaths: string[]; excerptChars: number } | undefined;
+      let repositoryGuideSummary: CodexStaging["repositoryGuideSummary"];
       if (!analyzer) {
         const launcher = await resolveCodexCommand(this.codexCommand, { cwd: root, environment: { ...process.env, ...this.environment } });
         controlHashes.set(codexPatchToolFile, hash(await writeCodexPatchTool(root, launcher))!);
+      }
+      if (!analyzer && request.repositoryGuides) {
+        const guides = request.repositoryGuides;
+        const packet = renderRepositoryGuides(guides);
+        await writeFile(join(root, repositoryGuideFile), packet, { mode: 0o444 });
+        const sha256 = hash(packet)!;
+        controlHashes.set(repositoryGuideFile, sha256);
+        repositoryGuideSummary = {
+          sha256,
+          available: guides.filter(guide => guide.status === "available").length,
+          noReference: guides.filter(guide => guide.status === "no-reference").length,
+          failed: guides.filter(guide => guide.status === "failed").length,
+        };
       }
       if (!analyzer && plan && request.taskKind !== "project-integration") {
         const planText = plan.markdown ?? JSON.stringify(plan, null, 2) + "\n";
@@ -863,8 +1244,29 @@ export class CodexWorkspaceTranslationRuntime {
         controlHashes.set(analysisEvidenceFile, hash(evidenceText)!);
         evidenceSummary = { entries: packet.entries.length, stalePaths: packet.stalePaths, excerptChars: packet.entries.reduce((sum, item) => sum + item.excerpt.length, 0) };
       }
-      return { root, historyRoot, baseline, historyBaseline, controlHashes, ...(planHash ? { planHash } : {}), ...(evidenceSummary ? { evidenceSummary } : {}) };
+      return { root, historyRoot, baseline, historyBaseline, controlHashes, ...(planHash ? { planHash } : {}),
+        ...(evidenceSummary ? { evidenceSummary } : {}), ...(repositoryGuideSummary ? { repositoryGuideSummary } : {}) };
     } catch (error) { await removeStagingTree(root); throw error; }
+  }
+
+  private async copyGuidanceTargetFiles(paths: readonly string[], root: string, protectedFiles: readonly string[], baseline: Map<string, string>, signal: AbortSignal): Promise<void> {
+    const protectedKey = (file: string) => process.platform === "win32" ? file.toLowerCase() : file;
+    const protectedSet = new Set(protectedFiles.map(file => protectedKey(file.replaceAll("\\", "/"))));
+    for (const file of new Set(paths)) {
+      signal.throwIfAborted();
+      validateWorkspacePath(file);
+      const parts = file.toLowerCase().split("/");
+      if (protectedSet.has(protectedKey(file)) || parts.some(part => generatedDirectoryNames.has(part) ||
+          codexMetadataDirectories.has(part) || sensitiveFileNames.has(part) || part.startsWith(".env.") || part.startsWith(".forexpore") ||
+          part.startsWith(".forexplore") || /(?:\.test|\.spec)\.[^.]+$/i.test(part)) ||
+          /(?:^|\/)recast\/[a-f0-9]{24}(?:\/|$)/.test(file.toLowerCase())) continue;
+      const content = this.files.read(file);
+      if (content === null) continue;
+      const target = join(root, file);
+      await mkdir(dirname(target), { recursive: true });
+      await writeFile(target, content);
+      baseline.set(file, content);
+    }
   }
 
   private async copyHistoryView(view: WorkspaceHistoryView | undefined, destination: string, signal: AbortSignal): Promise<void> {
@@ -943,7 +1345,9 @@ export class CodexWorkspaceTranslationRuntime {
     for (const [path, content] of after) {
       const before = stage.baseline.get(path);
       if (before === content) continue;
-      if (!allowed.has(path) && !(integration && before === undefined && isNewProjectIntegrationSource(path, writeFiles))) throw new Error(`Codex modified a file outside writeFiles: ${path}`);
+      const disposition = stagingWriteDisposition(path, before !== undefined, false, allowed, integration);
+      if (disposition === 'discard') continue;
+      if (disposition === 'correct') throw new Error(`Codex modified a file outside writeFiles: ${path}`);
       changed.push({ path, before: before ?? null, after: content });
     }
     for (const path of stage.baseline.keys()) {
@@ -976,10 +1380,11 @@ export class CodexWorkspaceTranslationRuntime {
     const entry: NonNullable<NonNullable<WorkspaceTranslationRun["agent"]>["stages"]>[number] = {
       stage, sandbox, command: this.codexCommand, ...(this.codexModel ? { model: this.codexModel } : {}),
       startedAt: result.startedAt, durationMs: result.durationMs, exitCode: result.exitCode,
+      ...(result.sessionId ? { sessionId: result.sessionId } : {}),
       inputChars: prompt.length, outputChars: result.outputChars,
       ...(result.usage ? { usage: result.usage } : {}),
       readFiles: [...new Set([...run.request.workspaceFiles.map(path => `target/${path}`), ...historyFiles.map(path => `history-view/source/${path}`)])].sort(),
-      commands: codexCommands(result.stdout),
+      commands: codexCommands(result.stdout).slice(-40),
       ...(stage === "translator" ? { finalMessage: boundedAnalyzerOutput(result.lastMessage).value } : {}),
     };
     const agent = run.agent ?? { kind: "codex" as const, command: this.codexCommand, ...(this.codexModel ? { model: this.codexModel } : {}), startedAt: result.startedAt, stages: [] };
@@ -1012,8 +1417,24 @@ export class CodexWorkspaceTranslationRuntime {
   private parseAnalyzerPlan(result: CodexInvocation): WorkspaceTranslationPlan {
     const markdown = result.lastMessage;
     if (!markdown.trim()) throw new Error("Codex Analyzer returned an empty implementation plan.");
-    // No schema validation or reconstruction: preserve the complete final response.
-    return { markdown, summary: markdown, mappings: [], dependencies: [], steps: [] };
+    // Markdown-only plans from earlier runtimes still hand off verbatim. Ignore
+    // malformed optional metadata without discarding the useful plan.
+    const block = /^```recast-providers[ \t]*\r?\n([\s\S]*?)^```[ \t]*\r?$/m.exec(markdown);
+    const plan: WorkspaceTranslationPlan = { markdown, summary: markdown, mappings: [], dependencies: [], steps: [] };
+    if (block) {
+      let entries: unknown;
+      try { entries = JSON.parse(block[1]!); } catch { return plan; }
+      if (Array.isArray(entries)) {
+        const checks: NonNullable<WorkspaceTranslationPlan['providerChecks']> = [];
+        for (const item of entries) {
+          if (!item || !['providerPath', 'entryPoint', 'scenario'].every(key => typeof item[key] === 'string' && item[key].trim())) continue;
+          const { providerPath, entryPoint, scenario } = item;
+          checks.push({ providerPath, entryPoint, scenario });
+        }
+        if (checks.length) plan.providerChecks = checks;
+      }
+    }
+    return plan;
   }
 
   private async assertStagingUnchanged(stage: { root: string; baseline: Map<string, string>; historyBaseline: Map<string, string>; planHash?: string }): Promise<void> {
@@ -1025,21 +1446,18 @@ export class CodexWorkspaceTranslationRuntime {
     for (const [path, content] of stage.baseline) if (after.get(path) !== content) throw new Error(`Codex Analyzer modified target file: ${path}`);
   }
 
-  private async assertControlFilesUnchanged(stage: { root: string; baseline: Map<string, string>; historyBaseline: Map<string, string>; planHash?: string; controlHashes?: Map<string, string> }, allowTransientRootFiles = false): Promise<void> {
+  private async assertControlFilesUnchanged(stage: { root: string; baseline: Map<string, string>; historyBaseline: Map<string, string>; planHash?: string; controlHashes?: Map<string, string> }, translator = false): Promise<string[]> {
     const entries = await readdir(stage.root, { withFileTypes: true });
-    // Codex CLI may create its empty local agent metadata directory in the
-    // staging root. It is outside both visible trees and is never copied back
-    // to the target; keep the scope check strict for every other root entry.
-    const allowed = new Set(["target", "history-view", "CODEX_IMPLEMENTATION_PLAN.json", "CODEX_IMPLEMENTATION_PLAN.md", "CODEX_ANALYZER_SCHEMA.json", ".codex-last-message.txt", ...(stage.controlHashes?.keys() ?? []), ...(allowTransientRootFiles ? [".agent-tmp"] : []), ...codexMetadataDirectories]);
+    const scratch: string[] = [];
+    const allowed = new Set(["target", "history-view", "CODEX_IMPLEMENTATION_PLAN.json", "CODEX_IMPLEMENTATION_PLAN.md", "CODEX_ANALYZER_SCHEMA.json", ".codex-last-message.txt", ...(stage.controlHashes?.keys() ?? []), ...(translator ? [".agent-tmp"] : []), ...codexMetadataDirectories]);
     for (const entry of entries) {
-      if (entry.isSymbolicLink()) throw new Error(`Codex created a symbolic link in staging: ${entry.name}`);
-      // A translator may leave a regular temporary artifact at the staging
-      // root. It is never copied back; only target/ is diffed below. Keep
-      // rejecting unknown directories so a new tree cannot hide writes.
+      // Only target/ is publishable. Leave unrelated root entries opaque,
+      // even if a scratch directory contains a source file or a link.
       if (!allowed.has(entry.name)) {
-        if (allowTransientRootFiles && entry.isFile()) continue;
+        if (translator) { scratch.push(entry.name); continue; }
         throw new Error(`Codex created an out-of-scope staging entry: ${entry.name}`);
       }
+      if (entry.isSymbolicLink()) throw new Error(`Codex created a symbolic link in staging: ${entry.name}`);
       if (codexMetadataDirectories.has(entry.name) && !entry.isDirectory()) throw new Error(`Codex metadata entry must be a directory: ${entry.name}`);
     }
     const history = join(stage.root, "history-view");
@@ -1057,6 +1475,7 @@ export class CodexWorkspaceTranslationRuntime {
       const target = join(stage.root, file);
       if (!(await lstat(target)).isFile() || createHash('sha256').update(await readFile(target)).digest('hex') !== expected) throw new Error(`Codex modified host control file: ${file}`);
     }
+    return scratch;
   }
 
   private validateHistoryView(view: WorkspaceHistoryView | undefined): void {
@@ -1150,7 +1569,7 @@ function codexCommands(stdout: string): Array<{ command: string; exitCode?: numb
       }
     } catch { /* partial or non-JSON output */ }
   }
-  return commands.slice(-40);
+  return commands;
 }
 
 /** chmod makes the host-owned read-only evidence removable on Linux too. */
@@ -1166,10 +1585,11 @@ async function removeStagingTree(root: string): Promise<void> {
 }
 
 async function copyVisibleTree(source: string, destination: string, protectedFiles: readonly string[], baseline: Map<string, string>, signal: AbortSignal): Promise<void> {
-  const protectedSet = new Set(protectedFiles.map(path => path.replaceAll("\\", "/")));
+  const protectedKey = (path: string) => process.platform === "win32" ? path.toLowerCase() : path;
+  const protectedSet = new Set(protectedFiles.map(path => protectedKey(path.replaceAll("\\", "/"))));
   await walkTree(source, "", async (relativePath, absolutePath) => {
     signal.throwIfAborted();
-    if (protectedSet.has(relativePath)) return;
+    if (protectedSet.has(protectedKey(relativePath))) return;
     const target = join(destination, ...relativePath.split("/")); await mkdir(dirname(target), { recursive: true });
     const content = await readFile(absolutePath);
     await writeFile(target, content);
@@ -1193,8 +1613,8 @@ async function walkTree(root: string, prefix: string, visit: (relativePath: stri
   }
 }
 
-async function collectTargetFiles(root: string, result: Map<string, string>): Promise<void> {
-  await rejectSymlinks(join(root, "target"), "");
+async function collectTargetFiles(root: string, result: Map<string, string>, corrected?: string[]): Promise<void> {
+  await rejectSymlinks(join(root, "target"), "", corrected);
   await collectAllFiles(join(root, "target"), "", result);
 }
 
@@ -1214,11 +1634,14 @@ async function collectAllFiles(root: string, prefix: string, result: Map<string,
   }
 }
 
-async function rejectSymlinks(root: string, prefix: string): Promise<void> {
+async function rejectSymlinks(root: string, prefix: string, corrected?: string[]): Promise<void> {
   for (const entry of await readdir(join(root, ...(prefix ? prefix.split("/") : [])), { withFileTypes: true })) {
     const relativePath = prefix ? `${prefix}/${entry.name}` : entry.name;
-    if (entry.isSymbolicLink()) throw new Error(`Codex created a symbolic link in staging: ${relativePath}`);
-    if (entry.isDirectory()) await rejectSymlinks(root, relativePath);
+    if (entry.isSymbolicLink()) {
+      if (!corrected) throw new Error(`Codex created a symbolic link in staging: ${relativePath}`);
+      await rm(join(root, relativePath));
+      corrected.push(relativePath);
+    } else if (entry.isDirectory()) await rejectSymlinks(root, relativePath, corrected);
   }
 }
 
@@ -1322,7 +1745,8 @@ function stopCodexProcess(child: ChildProcess | undefined): void {
   if (!child?.pid || child.exitCode !== null) return;
   if (process.platform === 'win32') {
     const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
-    killer.on('error', () => child.kill('SIGKILL'));
+    killer.once('error', () => child.kill('SIGKILL'));
+    killer.once('exit', code => { if (code !== 0 && child.exitCode === null) child.kill('SIGKILL'); });
   } else {
     try { process.kill(-child.pid, 'SIGKILL'); } catch { child.kill('SIGKILL'); }
   }

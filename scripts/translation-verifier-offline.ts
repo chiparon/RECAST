@@ -6,15 +6,127 @@
  * provider or starts a pipeline, so the deterministic script tests exercise
  * the same mapping the real callers use.
  */
+import { randomUUID } from 'node:crypto';
+import { link, lstat, mkdir, readFile, rename, unlink } from 'node:fs/promises';
+import { join } from 'node:path';
 import type { AgentTask } from '../services/translation-verifier/src/host/agent/task.js';
+import { messageText } from '../services/translation-verifier/src/host/agent/messages.js';
+import type { TestWriteReceipt } from '../services/translation-verifier/src/host/tools/write-target-test.js';
+import { assertTestPath, relativePath, resolveSafePath } from '../services/translation-verifier/src/host/tools/project-files.js';
 import type { TranslationVerifierChatModelOptions } from '../services/translation-verifier/src/host/agent/chat-model.js';
 import type { AgentTraceEvent } from '../services/translation-verifier/src/host/logging/trace-log.js';
 import type { FunctionGroupTestRun } from '../services/translation-verifier/src/host/tools/common.js';
 import { createTranslationVerifierChatModel } from '../services/translation-verifier/src/host/agent/chat-model.js';
+import { contractPublicDeclarations, draftContractTests, type ContractTestDraftInput } from '../apps/vscode-extension/src/project-contract-test-draft.js';
+import { contractDraftRequirement } from '../apps/vscode-extension/src/project-contract-requirements.js';
+import { previewContractTestEnvironment } from '../services/translation-verifier/src/host/testing/test-environment.js';
 import type {
+  ContractTestDraft,
   FunctionGroupVerificationInput,
   RequirementFunctionGroupVerificationInput,
 } from '../services/translation-verifier/src/types.js';
+
+export type DraftRollbackRecord = { path: string; archive?: string; lastHostContent?: string };
+
+/** Keep the original inode and its contents reviewable even if an editor races the move. */
+async function archiveRolledBackDraft(root: string, file: TestWriteReceipt, snapshot?: string): Promise<DraftRollbackRecord> {
+  const preserved = { path: file.path, lastHostContent: file.content };
+  assertTestPath(relativePath(file.path), [file.testRoot]);
+  const sourcePath = () => resolveSafePath(root, file.path);
+  const sameVersion = async (absolute: string) => {
+    const stat = await lstat(absolute, { bigint: true });
+    return stat.isFile() && stat.nlink === 1n && stat.dev === file.dev && stat.ino === file.ino &&
+      stat.size === BigInt(Buffer.byteLength(file.content)) && (await readFile(absolute)).equals(Buffer.from(file.content));
+  };
+  try {
+    if (!await sameVersion(sourcePath())) return preserved;
+    const archiveName = randomUUID() + '.txt';
+    const localArchive = () => resolveSafePath(root, file.testRoot + '/.' + archiveName);
+    let archive = snapshot ? join(snapshot, 'verifier-contract-tests', archiveName) : localArchive();
+    if (snapshot) await mkdir(join(snapshot, 'verifier-contract-tests'), { recursive: true });
+    try { await rename(sourcePath(), archive); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EXDEV') throw error;
+      // A snapshot on another drive cannot take ownership with a single rename.
+      archive = localArchive();
+      await rename(sourcePath(), archive);
+    }
+    if (await sameVersion(archive)) return { path: file.path, archive };
+    // The pathname changed between inspection and rename. Restore it exclusively
+    // when free. If an editor already recreated it, keep both versions intact.
+    try { await link(archive, sourcePath()); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST') return { ...preserved, archive };
+      throw error;
+    }
+    await unlink(archive);
+    return preserved;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT' || error instanceof Error && /linked (paths|files) are not allowed/i.test(error.message)) return preserved;
+    throw error;
+  }
+}
+
+/** Binds one module to the shared Translator's start notification. The draft stays
+ * in memory until an eligible post-write verifier joins it. */
+export function offlineContractDraft(input: {
+  root: string; moduleId: string; target: ContractTestDraftInput['target']; requirement: string;
+  publicDeclarations?: string[]; protectedFiles: readonly string[]; env: NodeJS.ProcessEnv;
+  rollbackDrafts?: boolean; log?: (message: string) => void;
+}, generate = draftContractTests) {
+  const controller = new AbortController(), signal = controller.signal;
+  let pending: Promise<ContractTestDraft | undefined> | undefined;
+  let contractPublicRequirement = input.requirement;
+  const created = new Map<string, TestWriteReceipt>();
+  const onTestWritten = (file: TestWriteReceipt) => {
+    const previous = created.get(file.path);
+    if (file.exclusiveDraft || previous && previous.dev === file.dev && previous.ino === file.ino) created.set(file.path, file);
+  };
+  const start = async () => {
+    const [requirement, environment] = await Promise.all([
+      contractDraftRequirement(input.root, input.requirement, input.target, input.protectedFiles, signal),
+      previewContractTestEnvironment(input.root, input.target.language),
+    ]);
+    signal.throwIfAborted();
+    contractPublicRequirement = requirement;
+    return generate({ model: { apiKey: input.env.DEEPSEEK_API_KEY!, model: input.env.DEEPSEEK_MODEL || 'deepseek-v4-flash',
+      apiBase: input.env.DEEPSEEK_API_BASE || 'https://api.deepseek.com/v1' }, signal, target: input.target,
+      publicDeclarations: input.publicDeclarations, requirement, ...environment },
+      async (_model, messages, requestSignal) => {
+        const chat = createTranslationVerifierChatModel({ ...offlineVerifierModelOptions(input.env), maxOutputTokens: 4096, maxOutputLimitRetries: 0 });
+        return messageText(await chat.invoke(messages, { signal: requestSignal }));
+      });
+  };
+  return {
+    onTranslatorStart() {
+      if (pending || signal.aborted || !input.env.DEEPSEEK_API_KEY) return;
+      input.log?.('Translator 已启动，Verifier 同时起草首批契约测试。');
+      pending = start().then(draft => {
+        if (!signal.aborted) input.log?.(draft ? `首批契约草稿完成（${draft.scenarios.length} 个场景，${draft.files.length} 个测试文件）。`
+          : '首批契约草稿为空，继续常规验证。');
+        return draft;
+      }).catch(() => {
+        if (!signal.aborted) input.log?.('首批契约草稿未完成，继续常规验证。');
+        return undefined;
+      });
+    },
+    async forVerifier() {
+      const contractTestDraft = await pending;
+      return contractTestDraft ? { contractTestDraft, contractTestModuleId: input.moduleId,
+        contractPublicDeclarations: contractPublicDeclarations(input.target, input.publicDeclarations), contractPublicRequirement,
+        ...(input.rollbackDrafts ? { onTestWritten } : {}) } : {};
+    },
+    async rollback(snapshot?: string) {
+      const records: DraftRollbackRecord[] = [];
+      for (const [path, file] of created) {
+        records.push(await archiveRolledBackDraft(input.root, file, snapshot));
+        created.delete(path);
+      }
+      return records;
+    },
+    async close() { controller.abort(); await pending; },
+  };
+}
 
 const DEFAULT_MAX_OUTPUT_TOKENS = 16_384;
 const DEFAULT_REQUEST_ATTEMPTS = 3;

@@ -30,6 +30,7 @@ import { projectAnalysisPresentation } from './project-analysis-presentation';
 import { MAX_RETRIEVAL_SCOPES, MAX_SELECTED_HISTORY_MODULES, type WorkspaceEvidenceScope, type WorkspaceHistoryCandidate, type WorkspaceHistoryView } from '@forexplore/contracts';
 import type { ModuleReranker } from '../../../services/code-intelligence-service/src/module-reranker';
 import { platformLocalPath, repositoryPathIdentity } from '../../../services/code-intelligence-service/src/platform-path';
+import { openRepositoryReferences } from '../../../services/adaptation-service/src/repository-references';
 import { createIndexingProgressReporter, indexingProgressMessage, isIndexingCancellation,
   type IndexingProgress, type RepositoryIndexingProgress } from './indexing-progress';
 
@@ -705,6 +706,19 @@ export class CodeIntelligenceHost {
     if (!repository) return null;
     const projects = await runtime.queryPort.listProjects(scope);
     return this.resolveProjectChoice(repository, projects.projects.map((project) => project.value)).projectId ?? null;
+  }
+
+  /** Pin the current window's historical sources for read-only Translator tools. */
+  async translatorReferences(signal: AbortSignal) {
+    const runtime = await this.runtime();
+    const visible = (await runtime.registry.list?.() ?? []).filter(r => r.role === 'history' && r.activeRevision && this.#visibleRepositoryIds.has(r.repositoryId));
+    const sources = await Promise.all(visible.map(async repository => {
+      const scope = { repositoryId: repository.repositoryId, analysisRevision: repository.activeRevision! };
+      const revision = await runtime.store.getRevision(scope);
+      return { repositoryId: scope.repositoryId, displayName: repository.displayName, directory: platformLocalPath(repository.localPath),
+        commit: revision?.sourceRevision, indexedFiles: async () => (await runtime.store.getStructuralIndex(scope))?.files ?? [] };
+    }));
+    return openRepositoryReferences(sources, signal);
   }
 
   /** Runs module-first retrieval only across this window's current historical repositories. */

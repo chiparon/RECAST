@@ -138,7 +138,9 @@ describe('anchored file edits', () => {
       call('complete_step', { stepId: 'implement' }), call('compile'), call('run_tests'), call('finish'),
     ]), true, stub);
     const result = await finished(runtime, runtime.start(request).id);
-    expect(result).toMatchObject({ status: 'completed', acceptance: 'behavior-verified' });
+    const diagnostics = [result.error, ...result.compilations.map(run => run.output),
+      ...(result.verification?.runs.map(run => run.output) ?? []), ...(result.events ?? []).slice(-5).map(event => event.message)].filter(Boolean);
+    expect(result, diagnostics.join('\n')).toMatchObject({ status: 'completed', acceptance: 'behavior-verified' });
     expect(await readFile(join(root, 'target.mjs'), 'utf8')).toBe(fixed);
     // The change record carries the untouched header, so review sees a real diff.
     expect(result.changes[0]).toMatchObject({ path: 'target.mjs', before: stub, after: fixed, applied: true });

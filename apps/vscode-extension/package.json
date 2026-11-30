@@ -14,7 +14,8 @@
   ],
   "main": "./dist/extension/extension.js",
   "files": [
-    "dist/extension/**",
+    "dist/extension/*.{js,cjs,wasm}",
+    "dist/extension/skills/**",
     "dist/extension/node_modules/**",
     "dist/webview/**",
     "media/**",
@@ -107,6 +108,10 @@
         "title": "RECAST: 恢复模块迁移审阅状态"
       },
       {
+        "command": "forexplore.configureVerifierEnvironment",
+        "title": "RECAST: 配置验证环境"
+      },
+      {
         "command": "forexplore.savePanelSettings",
         "title": "RECAST: 保存设置"
       }
@@ -114,6 +119,12 @@
     "configuration": {
       "title": "RECAST",
       "properties": {
+        "forexplore.verifier.pythonPath": {
+          "type": "string",
+          "scope": "machine",
+          "default": "",
+          "description": "Python 验证解释器文件的绝对路径。留空时自动发现；可以在 RECAST 工作台设置中选择文件并检查项目依赖。"
+        },
         "forexplore.executionMode": {
           "type": "string",
           "enum": [
@@ -302,6 +313,11 @@
                   "minimum": 1
                 }
               }
+            },
+            "translatorRunTests": {
+              "type": "boolean",
+              "default": false,
+              "description": "允许 Translator 在暂存代码上调用同一个固定公开测试命令。命令只取自受信任的用户设置，结果作为反馈。"
             },
             "protectedFiles": {
               "type": "array",

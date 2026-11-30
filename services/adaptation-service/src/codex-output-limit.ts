@@ -47,12 +47,13 @@ function record(value: unknown): Record<string, unknown> | undefined {
 }
 
 export function outputLimitInstructions(stage: 'analyzer' | 'translator', retry: number): string {
-  const size = retry > 1 ? 2_000 : 4_000;
   return [
-    retry ? `OUTPUT LIMIT RECOVERY ${retry}: the previous model call exceeded its single-response output budget. Its final response is incomplete and must not be treated as a completion.` : 'Keep each model response small; complete the task through multiple tool calls.',
+    retry ? `OUTPUT LIMIT RECOVERY ${retry}: the previous model call exceeded its single-response output budget. Its final response is incomplete and must not be treated as a completion.` : '',
+    stage === 'analyzer' && !retry ? 'Keep each model response small; complete the task through multiple tool calls.' : '',
+    stage === 'translator' && retry ? 'Previously executed edits remain in this same staging workspace. Inspect their current contents and continue the remaining work.' : '',
     stage === 'analyzer'
       ? 'Return a compact, complete implementation plan with file/symbol references. Do not quote source code, repeat the requirement, or include code dumps. Preserve every required behavior and dependency.'
-      : `Previously executed edits remain in this same staging workspace. Inspect their current contents and continue the remaining work. Make one focused edit to one file or symbol per tool call, keeping generated arguments below ${size} characters; split large implementations into several edits. Do not rewrite an entire large file or put patches in the final response.`,
+      : 'You may group related edits across authorized files in one tool call.',
     'Keep the complete original requirement, write permissions, test criteria and validation obligations. Shorter outputs must not mean omitted behavior, placeholders, weaker assertions or premature success.',
     stage === 'translator' ? 'Finish only after the complete implementation is done. Return one compact JSON object containing a short summary, without code or test dumps.' : '',
   ].filter(Boolean).join('\n');

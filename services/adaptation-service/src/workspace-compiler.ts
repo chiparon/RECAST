@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { lstatSync, realpathSync } from "node:fs";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { isAbsolute, relative, resolve, sep, toNamespacedPath } from "node:path";
 import type { WorkspaceCompilation, WorkspaceCompileCommand } from "@forexplore/contracts";
 
 export function validateWorkspaceCompileCommand(value: unknown): asserts value is WorkspaceCompileCommand {
@@ -9,6 +9,7 @@ export function validateWorkspaceCompileCommand(value: unknown): asserts value i
   if (typeof command.executable !== "string" || !command.executable.trim() || command.executable.includes("\0") ||
     !Array.isArray(command.args) || !command.args.every((arg) => typeof arg === "string" && !arg.includes("\0")) ||
     (command.cwd !== undefined && (typeof command.cwd !== "string" || isAbsolute(command.cwd) || command.cwd.includes("\0"))) ||
+    (command.windowsLongPaths !== undefined && typeof command.windowsLongPaths !== "boolean") ||
     (command.timeoutMs !== undefined && (!Number.isInteger(command.timeoutMs) || command.timeoutMs < 1000 || command.timeoutMs > 7_200_000))) {
     throw new Error("Compile command needs executable, args, optional relative cwd and timeoutMs (1000..7200000).");
   }
@@ -16,6 +17,7 @@ export function validateWorkspaceCompileCommand(value: unknown): asserts value i
 
 export async function compileWorkspace(
   root: string, command: WorkspaceCompileCommand, signal: AbortSignal,
+  options?: { pythonInterpreter?: string; environment?: NodeJS.ProcessEnv },
 ): Promise<WorkspaceCompilation> {
   validateWorkspaceCompileCommand(command);
   signal.throwIfAborted();
@@ -30,11 +32,13 @@ export async function compileWorkspace(
     let failure = "";
     let stopped = false;
     const child = spawn(command.executable, command.args, {
-      cwd, shell: false, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"],
+      cwd: command.windowsLongPaths ? toNamespacedPath(cwd) : cwd,
+      shell: false, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
       // In a VS Code extension host process.execPath is Electron. The packaged
       // Node compiler helper must run as Node rather than opening an IDE window.
-      env: command.executable === process.execPath ? { ...process.env, ELECTRON_RUN_AS_NODE: '1' } : process.env,
+      env: { ...(options?.environment ?? process.env), ...(command.executable === process.execPath ? { ELECTRON_RUN_AS_NODE: '1' } : {}),
+        ...(options?.pythonInterpreter ? { PYTHON_COMMAND: options.pythonInterpreter } : {}) },
     });
     const append = (text: string) => { output = (output + text).slice(-64_000); };
     child.stdout.setEncoding("utf8").on("data", append);

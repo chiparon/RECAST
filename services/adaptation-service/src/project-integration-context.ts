@@ -39,7 +39,7 @@ const productionExtensions = new Set([
 const ignoredDirectories = new Set([
   '.git', '.forexpore', '.forexplore', '.translation-verifier-tests', '.translation-verifier-coverage', '.recast-build', '.recast-tests', '.recast-tests-delivery',
   '.agent-tmp', '.codex', '.claude', 'node_modules', 'bin', 'obj', 'dist', 'build', 'out',
-  'target', 'coverage', 'test', 'tests', '__tests__', 'evaluation', 'results', '__pycache__', '.venv', 'venv',
+  'target', 'coverage', 'test', 'tests', '__tests__', 'evaluation', 'results', '__pycache__', '.pytest_cache', '.venv', 'venv',
 ]);
 const privateFiles = new Set(['.env', '.npmrc', 'id_rsa', 'id_ed25519']);
 
@@ -113,10 +113,9 @@ export async function prepareProjectIntegrationContext(root: string, modules: re
   const publicRequirements = requirements.join('\n\n');
   const requirement = [
     '# Project integration pass',
-    'Review the complete assembled production project independently against its public requirements. Trace public entry points through policies, ports, adapters and composition, repair discovered gaps, and preserve public APIs and build settings.',
-    'Derive expected behavior from cited public requirement passages and declared public contracts. Distinguish explicit guarantees from assumptions or ambiguity. Global Protocol entries are shared claims to review against those sources.',
-    'Create and run your own temporary integration checks under .agent-tmp/integration-checks/. Exercise real call chains, positive and negative cases, required state preconditions, identity and authorization boundaries, repeated operations and retries, time boundaries, concurrency and dependency failures where applicable. Record actual commands, results, unexecuted cases and remaining uncertainty; compilation and green helper suites alone do not prove complete behavior.',
-    'All listed production sources may be repaired and compatible production sources may be added under the existing source root. Public requirements and build settings remain read-only.',
+    'Exercise important documented uses on the assembled project. Reproduce one caller-visible failure per proposed repair, and preserve public APIs and existing successful behavior.',
+    'Use .agent-tmp/integration-checks/ for independent replayable cases. Leave ambiguous contracts and unsupported edits out of the proposed repair groups.',
+    'Production files participating in a reproduced issue may be repaired; compatible production sources may be added under the existing source root. Requirements and build settings remain read-only.',
     `## Public requirements\n${publicRequirements.length <= 48_000
       ? publicRequirements || 'Read the project README and public source contracts.'
       : 'Read every document listed below directly; complete public text is available in the workspace.\n' + readOnlyFiles.filter(path => /^requirements\//i.test(path)).join('\n')}`,
@@ -153,7 +152,7 @@ export async function collectProjectIntegrationEvidence(stagingRoot: string): Pr
       if (files.length >= 32 || remainingBytes <= 0) { omissions.push('Evidence budget reached; additional files omitted.'); return; }
       if (entry.isSymbolicLink()) { omissions.push(`${path}: symlink omitted`); continue; }
       if (entry.isDirectory()) { await visit(join(directory, entry.name), path); continue; }
-      if (!entry.isFile() || !(productionExtensions.has(extname(path).toLowerCase()) || /\.(?:md|log|txt|json|sh|ps1)$/i.test(path))) continue;
+      if (!entry.isFile() || !(productionExtensions.has(extname(path).toLowerCase()) || /\.(?:cjs|md|log|txt|json|sh|ps1)$/i.test(path))) continue;
       const absolute = join(directory, entry.name);
       if ((await stat(absolute)).size > 2 * 1024 * 1024) { omissions.push(`${path}: oversized evidence omitted`); continue; }
       const bytes = await readFile(absolute);

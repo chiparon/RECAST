@@ -217,7 +217,7 @@ npm test
 
 `npm run dev` 是开发入口的别名。已有开发窗口再次启动时会重载，也可执行 **Developer: Reload Window**。当前前端项目翻译预算为每次运行 2 小时，失败以阶段记录为准。
 
-模型单次输出超限时，流水线会在原时限内自动小步续接，默认最多额外重试 3 次；恢复后继续正常编译与验收。参数不兼容会单独提示，详见[输出超限与自动恢复](docs/output-limit-recovery.zh-CN.md)。
+模型单次输出超限时，流水线会在原时限内从已有修改自动续接，默认最多额外重试 3 次；恢复后继续正常编译与验收。参数不兼容会单独提示，详见[输出超限与自动恢复](docs/output-limit-recovery.zh-CN.md)。
 
 独立 HTTP / MCP 集成才使用 `npm run dev:adaptation` 或 `npm run dev:mcp`，参考各服务 `.env.example`；独立 HTTP 默认端口 `8788`。**普通扩展入口之外不要再预启动同一个适配后端。** MCP 和 Claude Code 工作流见 [MCP 服务说明](services/adaptation-mcp-server/README.md)。
 

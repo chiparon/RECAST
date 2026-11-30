@@ -91,6 +91,7 @@ export type WebviewToHostMessage =
   | { type: 'SETTINGS_VISIBILITY_CHANGED'; open: boolean }
   | { type: 'BROWSE_REFERENCE_FOLDERS'; requestId: string }
   | { type: 'CONFIGURE_MODEL_KEY' }
+  | { type: 'CONFIGURE_VERIFIER_ENVIRONMENT' }
   | { type: 'CLEAR_MODEL_KEY' }
   | { type: 'WORKSPACE_TRANSLATION'; requestId: string; action: 'describe' | 'start' | 'read' | 'cancel' | 'resume' | 'rollback'; profileId?: string; runId?: string; moduleScopeId?: string }
   | { type: 'READY' }
@@ -236,6 +237,7 @@ export function isWebviewToHostMessage(value: unknown): value is WebviewToHostMe
       return hasOnlyKeys(message, ['type', 'mode']) && typeof message.mode === 'string' && ['browse', 'input', 'workspace'].includes(message.mode);
     case 'READY':
     case 'CONFIGURE_MODEL_KEY':
+    case 'CONFIGURE_VERIFIER_ENVIRONMENT':
     case 'CLEAR_MODEL_KEY':
     case 'APPLY_CURRENT_RUN':
     case 'CHECK_REPOSITORIES':

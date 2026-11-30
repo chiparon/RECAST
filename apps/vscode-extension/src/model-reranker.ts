@@ -12,7 +12,7 @@ export class ConfiguredModelReranker implements ModuleReranker {
     this.identity = identity;
   }
 
-  cacheKey(): string { return this.identity() + (this.selectionOptions ? ':implementation-references-v2' : ''); }
+  cacheKey(): string { return this.identity() + (this.selectionOptions ? ':implementation-references-v3' : ''); }
 
   /** Compatibility adapter for callers that still provide structured module candidates. */
   async rerank(requirement: string, candidates: readonly RerankCandidate[], signal?: AbortSignal): Promise<RerankCandidate[]> {
@@ -52,7 +52,7 @@ export class ConfiguredModelReranker implements ModuleReranker {
         payload.order.some(id => typeof id !== 'string' || !byId.has(id))) throw new Error('模型重排返回了无效候选顺序');
     if (this.selectionOptions) {
       const selection=payload.selection;
-      if(!selection || !Array.isArray(selection.selected) || selection.selected.length<1 || selection.selected.length>3 ||
+      if(!selection || !Array.isArray(selection.selected) || selection.selected.length>3 ||
         new Set(selection.selected.map(c=>c.id)).size!==selection.selected.length ||
         selection.selected.some((c,i)=>!byId.has(c.id)||(payload.order as string[])[i]!==c.id ||
           [c.reason,c.evidence,c.incrementalValue].some(v=>typeof v!=='string'||!v.trim())))

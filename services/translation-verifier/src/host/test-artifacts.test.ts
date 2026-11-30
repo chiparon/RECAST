@@ -11,7 +11,7 @@ import { AIMessage } from '@langchain/core/messages';
 import { messageText } from './agent/messages.js';
 import { createWriteTargetTestTool } from './tools/write-target-test.js';
 import { createTestArtifactRecorder } from './test-artifact-recorder.js';
-import { copyRetainedTestSuite, readRetainedTestSuite, recoverRetainedTestDelivery, retainedTestDirectory } from './test-artifacts.js';
+import { copyRetainedTestSuite, readRetainedTestSuite, recoverRetainedTestDelivery, retainedTestDirectory, RETAINED_TEST_RUNNER, upgradeRetainedTestRunner } from './test-artifacts.js';
 import type { ToolRuntimeContext, ToolState } from './tools/common.js';
 
 const roots: string[] = [], exec = promisify(execFile);
@@ -35,6 +35,58 @@ async function fixture() {
   await record(); const suite = (await readRetainedTestSuite(source, 'prices'))!;
   return { root, source, output, testPath, directory, record, suite, state };
 }
+
+it('keeps frozen test bytes in a fresh checkout with Git newline conversion enabled', async () => {
+  const { source, output, suite } = await fixture();
+  const git = (...args: string[]) => exec('git', ['-c', 'core.autocrlf=true', '-C', source, ...args]);
+  await git('init', '-q');
+  await git('add', '--force', '.');
+  await git('-c', 'user.name=Test', '-c', 'user.email=test@localhost', '-c', 'core.hooksPath=', 'commit', '--no-gpg-sign', '-qm', 'delivery');
+  await git('clone', '-q', '--local', source, output);
+  expect(await readRetainedTestSuite(output, suite.id)).toEqual(suite);
+});
+
+it('replays independent suites after a failure and reports every failing owner at the end', async () => {
+  const root = await temporary(), runner = join(root, '.recast-tests', 'run.cjs');
+  await mkdir(dirname(runner));
+  await writeFile(runner, RETAINED_TEST_RUNNER);
+  const ids = ['invoice', 'tax', 'receipt'];
+  for (const [index, id] of ids.entries()) {
+    const dir = join(dirname(runner), String(index).padStart(24, '0'));
+    await mkdir(dir);
+    await writeFile(join(dir, 'manifest.json'), JSON.stringify({ id }));
+    await writeFile(join(dir, 'run.cjs'), 'console.log("observed '+id+'"); process.exitCode='+ (index === 1 ? 0 : 1));
+  }
+  const outcome = await exec(process.execPath, [runner]).catch(error => error);
+  expect(outcome.code).toBe(1);
+  for (const id of ids) expect(outcome.stdout).toContain('observed '+id);
+  expect(outcome.stderr.trim().split(/\r?\n/)).toEqual(['RECAST_SUITE_FAILED "invoice"', 'RECAST_SUITE_FAILED "receipt"']);
+});
+
+it('upgrades a resumed delivery with the original runner and preserves an unrecognized file', async () => {
+  const root = await temporary(), runner = join(root, '.recast-tests', 'run.cjs');
+  await mkdir(dirname(runner));
+  // Exact bytes delivered by the original Host. The checksum prevents replacing user edits.
+  const original = `'use strict';
+const fs = require('node:fs'), path = require('node:path'), {spawnSync} = require('node:child_process');
+const suites = fs.readdirSync(__dirname).sort().filter(name => /^[a-f0-9]{24}$/.test(name) && fs.existsSync(path.join(__dirname,name,'manifest.json')));
+if (!suites.length) { console.error('No retained RECAST test suites.'); process.exit(1); }
+for (const suite of suites) {
+ const manifest=JSON.parse(fs.readFileSync(path.join(__dirname,suite,'manifest.json'),'utf8'));
+ console.log('Running RECAST test suite: '+manifest.id);
+ const result = spawnSync(process.execPath,[path.join(__dirname,suite,'run.cjs')],{cwd:path.dirname(__dirname),stdio:'inherit',shell:false,windowsHide:true,env:{...process.env,ELECTRON_RUN_AS_NODE:'1'}});
+ if (result.error) console.error(result.error.message);
+ if (result.error || result.status !== 0) {console.error('RECAST_SUITE_FAILED '+JSON.stringify(manifest.id));process.exit(result.status || 1);}
+}
+`;
+  await writeFile(runner, original);
+  await upgradeRetainedTestRunner(root);
+  await upgradeRetainedTestRunner(root);
+  expect(await readFile(runner, 'utf8')).toBe(RETAINED_TEST_RUNNER);
+  await writeFile(runner, '// custom');
+  await expect(upgradeRetainedTestRunner(root)).rejects.toThrow();
+  expect(await readFile(runner, 'utf8')).toBe('// custom');
+});
 
 it('retains tests through a model interruption, isolates existing tests and checkpoints every write', async () => {
   const root = await temporary(), output = join(root, 'output'); await mkdir(output);

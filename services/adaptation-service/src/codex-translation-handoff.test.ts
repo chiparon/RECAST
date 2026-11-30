@@ -4,6 +4,53 @@ import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import { CodexWorkspaceTranslationRuntime } from './codex-workspace-translation-runtime';
 
+it('waits before writing a consumer, then compiles and executes it against the implemented provider', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'recast-provider-handoff-'));
+  const cli = join(root, 'fixture-agent.mjs');
+  let runtime: CodexWorkspaceTranslationRuntime | undefined;
+  try {
+    const scenario = { providerPath: 'rates.mjs', entryPoint: 'quote', scenario: 'Three items at rate seven cost 21.' };
+    const plan = ['# Implement quote', '```recast-providers', JSON.stringify([scenario]), '```'].join('\r\n');
+    const skeleton = 'export function quote() { throw Error("not implemented"); }';
+    await writeFile(join(root, 'quote.mjs'), skeleton);
+    await writeFile(join(root, 'rates.mjs'), 'export function rate() { throw Error("not implemented"); }');
+    await writeFile(cli, `import fs from 'node:fs';
+const out = process.argv[process.argv.indexOf('--output-last-message')+1];
+if(fs.readFileSync(0,'utf8').includes('You are the Analyzer Codex')) fs.writeFileSync(out,${JSON.stringify(plan)});
+else {
+  fs.writeFileSync('target/quote.mjs', "import {rate} from './rates.mjs'; export const quote = n => rate()*n;");
+  fs.writeFileSync(out, 'Uses the public provider.');
+}`);
+    let providerReady = false;
+    let writerStarts = 0;
+    runtime = new CodexWorkspaceTranslationRuntime({ workspaceRoot: root, codexCommand: cli,
+      onTranslatorStart: () => { writerStarts++; },
+      deferForProviders: async received => { expect(received.providerChecks).toEqual([scenario]); return !providerReady; },
+      compileCommand: { executable: process.execPath, args: ['-e', "import('./quote.mjs').then(m=>require('node:assert/strict').equal(m.quote(3),21))"] } });
+    const request = { spec: 'Quote a quantity at the public rate.', sourceLanguage: 'JavaScript', targetLanguage: 'JavaScript',
+      context: [], workspaceFiles: ['quote.mjs', 'rates.mjs'], writeFiles: ['quote.mjs'] };
+    async function runAttempt() {
+      let run = runtime!.start(request);
+      while (['analyzing', 'translating', 'compiling', 'testing'].includes(run.status)) {
+        await new Promise(resolve => setTimeout(resolve, 20)); run = runtime!.get(run.id);
+      }
+      return run;
+    }
+    const held = await runAttempt();
+    expect(writerStarts).toBe(0);
+    expect(held).toMatchObject({ status: 'interrupted', deferredForProviders: true, changes: [], modelTurns: 1 });
+    expect(await readFile(join(root, 'quote.mjs'), 'utf8')).toBe(skeleton);
+    await writeFile(join(root, 'rates.mjs'), 'export const rate = () => 7;');
+    providerReady = true;
+    const done = await runAttempt();
+    expect(writerStarts).toBe(1);
+    expect(done.status, done.error).toBe('completed');
+    expect(done.compilations.map(test => test.success)).toEqual([true]);
+  } finally {
+    await runtime?.shutdown(); await rm(root, { recursive: true, force: true });
+  }
+});
+
 it.each(['none', 'RECAST_APPLY_PATCH.cjs', 'CODEX_ANALYSIS_EVIDENCE.json'])('hands off versioned dependencies and rejects control-file changes (%s)', async tamper => {
   const root = await mkdtemp(join(tmpdir(), 'recast-handoff-'));
   const scripts = await mkdtemp(join(tmpdir(), 'recast-handoff-cli-'));

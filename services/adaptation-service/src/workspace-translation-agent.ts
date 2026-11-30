@@ -123,15 +123,42 @@ export function object(value: unknown): Record<string, unknown> {
 export function validateWorkspaceTranslationRequest(value: unknown): asserts value is WorkspaceTranslationRequest {
   const input = object(value);
   const integration = input.taskKind === "project-integration";
-  const allowed = ["spec", "sourceLanguage", "targetLanguage", "context", "workspaceFiles", "writeFiles", "evidenceScopes", "historyView", "translationMode", "taskKind", "moduleProtocol", "globalProtocol"];
+  const allowed = ["spec", "sourceLanguage", "targetLanguage", "context", "workspaceFiles", "writeFiles", "evidenceScopes", "historyView", "translationMode", "taskKind", "moduleProtocol", "globalProtocol", "repositoryGuides"];
   if (Object.keys(input).some((key) => !allowed.includes(key)) || !nonempty(input.spec) || input.spec.length > 64_000 ||
     !nonempty(input.sourceLanguage) || !nonempty(input.targetLanguage) ||
     input.sourceLanguage.length > 80 || input.targetLanguage.length > 80 ||
     !stringArray(input.workspaceFiles) || !stringArray(input.writeFiles) ||
     (input.translationMode !== undefined && !["analyzer-translator", "direct-translator"].includes(String(input.translationMode))) ||
-    (input.taskKind !== undefined && !["module", "project-integration"].includes(String(input.taskKind))) ||
+    (input.taskKind !== undefined && !["module", "repository-implementation", "project-integration"].includes(String(input.taskKind))) ||
     !input.writeFiles.length || input.writeFiles.length > (integration ? 4096 : 128) || input.workspaceFiles.length > (integration ? 8192 : 256) ||
     !Array.isArray(input.context) || input.context.length > 256) throw new Error("Invalid workspace translation request.");
+  if (input.repositoryGuides !== undefined) {
+    if (input.taskKind !== "repository-implementation" || !Array.isArray(input.repositoryGuides)) {
+      throw new Error("Repository guides require a repository implementation request.");
+    }
+    const modules = new Set<string>();
+    for (const raw of input.repositoryGuides) {
+      const guide = object(raw);
+      if (Object.keys(guide).some(key => !["moduleId", "moduleName", "sourceFiles", "status", "markdown", "sources"].includes(key)) ||
+          !nonempty(guide.moduleId) || modules.has(guide.moduleId) || !nonempty(guide.moduleName) || !stringArray(guide.sourceFiles) ||
+          !["available", "no-reference", "failed"].includes(String(guide.status)) || !nonempty(guide.markdown)) {
+        throw new Error("Invalid or duplicate repository guide.");
+      }
+      modules.add(guide.moduleId);
+      guide.sourceFiles.forEach(validateWorkspacePath);
+      if (guide.sources === undefined) continue;
+      if (!Array.isArray(guide.sources)) throw new Error("Invalid repository guide sources.");
+      for (const rawSource of guide.sources) {
+        const source = object(rawSource);
+        if (Object.keys(source).some(key => !["repositoryId", "analysisRevision", "moduleId", "projectId", "name", "manifestHash"].includes(key)) ||
+            !nonempty(source.repositoryId) || !nonempty(source.analysisRevision) || !nonempty(source.moduleId) ||
+            ["projectId", "name"].some(key => source[key] !== undefined && !nonempty(source[key])) ||
+            (source.manifestHash !== undefined && (typeof source.manifestHash !== "string" || !/^[a-f0-9]{64}$/i.test(source.manifestHash)))) {
+          throw new Error("Invalid repository guide source.");
+        }
+      }
+    }
+  }
   if (input.evidenceScopes !== undefined) {
     if (!Array.isArray(input.evidenceScopes) || input.evidenceScopes.length > MAX_RETRIEVAL_SCOPES) {
       throw new Error(`At most ${MAX_RETRIEVAL_SCOPES} history revisions may be in evidence scope.`);

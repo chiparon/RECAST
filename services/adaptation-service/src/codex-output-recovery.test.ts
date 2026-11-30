@@ -21,7 +21,8 @@ async function fixture(script: string, options: { retries?: number; timeoutMs?: 
   await writeFile(join(project, 'main.js'), 'exports.answer = () => 0;\n');
   await writeFile(join(project, 'acceptance.cjs'), "require('node:assert/strict').equal(require('./main.js').answer(), 42);\n");
   const cli = join(root, 'codex.mjs'), state = join(root, 'calls.json');
-  await writeFile(cli, `import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+  await writeFile(cli, `import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 const prompt = readFileSync(0, 'utf8');
 const statePath = process.env.RECAST_RECOVERY_STATE;
 const calls = existsSync(statePath) ? JSON.parse(readFileSync(statePath, 'utf8')) : [];
@@ -50,13 +51,81 @@ ${script}
 }
 
 describe('output-limit recovery through the real subprocess and Host checks', () => {
+  it.each(['initial', 'continuation', 'repair'])('applies a large patch to two authorized files in one %s call', async mode => {
+    const retry = mode === 'continuation';
+    const f = await fixture(`
+if (/one file or symbol|below (?:20000|4000|2000) characters|split large implementations/.test(prompt)) process.exit(91);
+if (${mode === 'repair'} && !prompt.includes('Observed test failures')) process.exit(95);
+if (${retry} && calls.length === 1) {
+  writeFileSync('target/main.js', 'exports.answer = () => 1;\\n');
+  limit();
+}
+if (call.recovery !== ${retry}) process.exit(92);
+mkdirSync('.agent-tmp', { recursive: true });
+const diff = [
+  '*** Begin Patch', '*** Update File: target/main.js', '@@',
+  '-exports.answer = () => ' + (${retry} ? '1' : '0') + ';',
+  '+exports.answer = () => require("./helper.js").value;',
+  '*** Update File: target/helper.js', '@@', '-exports.value = 0;',
+  '+exports.value = 42;', '+//' + 'large edit '.repeat(9_000), '*** End Patch',
+].join('\\n');
+writeFileSync('.agent-tmp/combined.patch', diff);
+const result = spawnSync(process.execPath, ['RECAST_APPLY_PATCH.cjs', '.agent-tmp/combined.patch'], { stdio: 'inherit' });
+if (result.status !== 0) process.exit(result.status ?? 93);
+finish('Updated both files');
+`);
+    try {
+      await writeFile(join(f.project, 'helper.js'), 'exports.value = 0;\n');
+      f.request.workspaceFiles.push('helper.js');
+      f.request.writeFiles.push('helper.js');
+      const run = mode === 'repair'
+        ? f.runtime.startVerificationRepair(f.request, { taskId: 'task', ownerModuleId: 'owner' }, {
+            attempt: 1, status: 'failure',
+            issue: { kind: 'translation', description: 'answer() returns 0', sourcePath: 'main.js' },
+            failingTests: [{ id: 'answer', message: 'expected 42, got 0', versions: [] }],
+          })
+        : f.runtime.start(f.request);
+      const done = await f.done(run);
+      expect(done.error).toBeUndefined();
+      expect(done.acceptance).toBe('behavior-verified');
+      expect(done.agent?.stages?.at(-1)?.patchTool).toMatchObject({ attempts: 1, failures: 0 });
+      expect((await f.calls()).length).toBe(retry ? 2 : 1);
+      expect(await readFile(join(f.project, 'helper.js'), 'utf8')).toContain('//large edit ');
+    } finally { await f.close(); }
+  });
+
+  it('preserves the host write allowlist after applying a large patch in staging', async () => {
+    const f = await fixture(`
+if (calls.length !== 1) process.exit(94);
+mkdirSync('.agent-tmp', { recursive: true });
+writeFileSync('.agent-tmp/outside-scope.patch', [
+  '*** Begin Patch', '*** Update File: target/main.js', '@@',
+  '-exports.answer = () => 0;', '+exports.answer = () => 42;',
+  '*** Add File: target/unauthorized.js', '+//' + 'not authorized '.repeat(9_000), '*** End Patch',
+].join('\\n'));
+const result = spawnSync(process.execPath, ['RECAST_APPLY_PATCH.cjs', '.agent-tmp/outside-scope.patch'], { stdio: 'inherit' });
+if (result.status !== 0) process.exit(result.status ?? 93);
+finish('Staged edits');
+`, { retries: 0 });
+    try {
+      const done = await f.done(f.runtime.start(f.request));
+      expect(done.status).toBe('completed');
+      expect(done.acceptance).toBe('behavior-verified');
+      expect(done.agent?.stages?.[0]?.patchTool).toMatchObject({ attempts: 1, failures: 0 });
+      await expect(readFile(join(f.project, 'unauthorized.js'))).rejects.toMatchObject({ code: 'ENOENT' });
+      expect(await readFile(join(f.project, 'main.js'), 'utf8')).toContain('() => 42');
+    } finally { await f.close(); }
+  });
+
   it.each([1, 0])('keeps staged edits and completes compile and behavior checks after a truncated exit %s', async exitCode => {
-    const f = await fixture(`if (calls.length === 1) {
+    const f = await fixture(`if (!prompt.includes('You may group related edits across authorized files in one tool call.') ||
+    !prompt.includes('answer must return 42') ||
+    /one file or symbol|below (4000|2000) characters|split large implementations/.test(prompt)) process.exit(91);
+if (calls.length === 1) {
   writeFileSync('target/main.js', 'exports.answer = () =>');
   finish('An earlier summary is not completion'); limit(${exitCode});
 }
 if (!call.recovery || call.source !== 'exports.answer = () =>' || calls[0].root !== call.root) process.exit(90);
-if (!prompt.includes('one focused edit') || !prompt.includes('answer must return 42')) process.exit(91);
 writeFileSync('target/main.js', 'exports.answer = () => 42;'); finish('Completed');`);
     try {
       const done = await f.done(f.runtime.start(f.request));
@@ -69,7 +138,7 @@ writeFileSync('target/main.js', 'exports.answer = () => 42;'); finish('Completed
       expect(done.modelTurns).toBe(2);
       expect(await f.calls()).toHaveLength(2);
       expect(await readFile(join(f.project, 'main.js'), 'utf8')).toContain('42');
-      expect(done.events?.some(event => event.message.includes('正在以小步修改续接'))).toBe(true);
+      expect(done.events?.some(event => event.message.includes('保留执行副本，正在续接'))).toBe(true);
     } finally { await f.close(); }
   });
 

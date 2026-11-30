@@ -13,10 +13,15 @@ it('keeps failed key drafts for retry, clears them on provider changes/success, 
   const container = document.createElement('div'); document.body.append(container);
   const root = createRoot(container); unmount = () => root.unmount();
   const save = vi.fn();
-  const props = { llm: DEFAULT_LLM_SETTINGS, topK: 4, repositoryPaths: [], repositoryStatuses: [],
+  const configureEnvironment = vi.fn();
+  const props = { llm: DEFAULT_LLM_SETTINGS, topK: 4, repositoryPaths: [], repositoryStatuses: [], onConfigureVerifierEnvironment: configureEnvironment,
     modelKeyStatus: { configured: true }, onCheckRepositories: vi.fn(), onSelectCodeIntelligenceProject: vi.fn(),
     onSave: save, onCancel: vi.fn() };
   await act(async () => root.render(<SettingsPanel {...props} saving={false} />));
+  const environmentButton = container.querySelector<HTMLButtonElement>('section[aria-label="验证环境"] button')!;
+  await act(async () => environmentButton.click());
+  expect(configureEnvironment).toHaveBeenCalledOnce();
+  expect(save).not.toHaveBeenCalled();
   const input = container.querySelector<HTMLInputElement>('[aria-label="API Key"]')!;
   expect(input.type).toBe('password');
   expect(input.value).toMatch(/^•+$/);

@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { readProjectFile, relativePath, resolveSafePath } from './tools/project-files.js';
@@ -32,19 +32,49 @@ export const RETAINED_TEST_RUNNER = `'use strict';
 const fs = require('node:fs'), path = require('node:path'), {spawnSync} = require('node:child_process');
 const suites = fs.readdirSync(__dirname).sort().filter(name => /^[a-f0-9]{24}$/.test(name) && fs.existsSync(path.join(__dirname,name,'manifest.json')));
 if (!suites.length) { console.error('No retained RECAST test suites.'); process.exit(1); }
+const failures = [];
 for (const suite of suites) {
- const manifest=JSON.parse(fs.readFileSync(path.join(__dirname,suite,'manifest.json'),'utf8'));
- console.log('Running RECAST test suite: '+manifest.id);
- const result = spawnSync(process.execPath,[path.join(__dirname,suite,'run.cjs')],{cwd:path.dirname(__dirname),stdio:'inherit',shell:false,windowsHide:true,env:{...process.env,ELECTRON_RUN_AS_NODE:'1'}});
- if (result.error) console.error(result.error.message);
- if (result.error || result.status !== 0) {console.error('RECAST_SUITE_FAILED '+JSON.stringify(manifest.id));process.exit(result.status || 1);}
+ let id = suite;
+ try {
+   id = JSON.parse(fs.readFileSync(path.join(__dirname,suite,'manifest.json'),'utf8')).id;
+   console.log('Running RECAST test suite: '+id);
+   const result = spawnSync(process.execPath,[path.join(__dirname,suite,'run.cjs')],{cwd:path.dirname(__dirname),stdio:'inherit',shell:false,windowsHide:true,env:{...process.env,ELECTRON_RUN_AS_NODE:'1'}});
+   if (result.error) throw result.error;
+   if (result.status !== 0) failures.push(id);
+ } catch (error) { console.error(error.message); failures.push(id); }
 }
+for (const id of failures) console.error('RECAST_SUITE_FAILED '+JSON.stringify(id));
+process.exitCode = failures.length ? 1 : 0;
 `;
 
 export function retainedTestDirectory(id: string): string {
   return `.recast-tests/${createHash('sha256').update(id).digest('hex').slice(0, 24)}`;
 }
+export function retainedTestRoot(directory: string, root: string): string {
+  return root.startsWith(directory + '/') ? root : root + '/recast/' + directory.split('/')[1];
+}
 const digest = (content: string | Buffer) => createHash('sha256').update(content).digest('hex');
+export const retainedGitAttributes = { path: '.recast-tests/.gitattributes', content: '* -text\n' };
+/** Allow resuming deliveries written with the original stop-on-first-failure runner. */
+export function isRetainedTestRunner(content: string): boolean {
+  return content === RETAINED_TEST_RUNNER || digest(content) === '840846c6179dd8efdefb138b1bb34abf638c85799c470e1d27e6bb2739bec563';
+}
+
+/** Upgrade only the Host-owned entry point. Individual tests and manifests stay frozen. */
+export async function upgradeRetainedTestRunner(root: string): Promise<void> {
+  const runner = resolveSafePath(root, '.recast-tests/run.cjs');
+  const current = await readFile(runner, 'utf8');
+  if (current === RETAINED_TEST_RUNNER) return;
+  if (!isRetainedTestRunner(current)) throw new Error('Unrecognized retained test runner.');
+  const temporary = resolveSafePath(root, `.recast-tests-delivery/runner-${randomUUID()}`);
+  await mkdir(dirname(temporary), { recursive: true });
+  try {
+    await writeFile(temporary, RETAINED_TEST_RUNNER, { flag: 'wx' });
+    await rename(temporary, runner);
+  } finally {
+    await rm(temporary, { force: true });
+  }
+}
 
 function allowedPath(path: string, suite: Pick<RetainedTestSuite, 'directory' | 'testRoots'>): boolean {
   relativePath(path);
@@ -69,7 +99,8 @@ export async function readRetainedTestSuite(root: string, id: string, verifyFile
   }
   const names = new Set<string>();
   for (const file of suite.files) {
-    if (!file || typeof file.path !== 'string' || !allowedPath(file.path, suite) || !/^[a-f0-9]{64}$/.test(file.sha256) || names.has(file.path)) throw new Error(`Invalid retained test file: ${manifest}`);
+    const sharedAttributes = file?.path === retainedGitAttributes.path && file.sha256 === digest(retainedGitAttributes.content);
+    if (!file || typeof file.path !== 'string' || !(sharedAttributes || allowedPath(file.path, suite)) || !/^[a-f0-9]{64}$/.test(file.sha256) || names.has(file.path)) throw new Error(`Invalid retained test file: ${manifest}`);
     names.add(file.path);
     if (verifyFiles && digest(await readProjectFile(root, file.path)) !== file.sha256) throw new Error(`Retained test file changed: ${file.path}`);
   }
@@ -112,7 +143,8 @@ export async function copyRetainedTestSuite(from: string, to: string, suite: Ret
     if (!previousPaths.has(path)) {
       try {
         const current = await readFile(target, 'utf8');
-        if (path === '.recast-tests/run.cjs' && current === RETAINED_TEST_RUNNER || path === '.recast-tests/README.md' && current === RETAINED_TEST_README) continue;
+        if (path === '.recast-tests/run.cjs' && isRetainedTestRunner(current) || path === '.recast-tests/README.md' && current === RETAINED_TEST_README) continue;
+        if (path === retainedGitAttributes.path && current === retainedGitAttributes.content) continue;
         throw new Error(`Refusing to overwrite an existing project test: ${path}`);
       }
       catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }

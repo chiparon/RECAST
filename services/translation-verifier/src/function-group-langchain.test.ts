@@ -153,6 +153,22 @@ function groupVerifier(fixture: Fixture, model: ScriptedChatModel, extra: {
 }
 
 describe("LangChain translation function-group verification", () => {
+  it("hands the reproduced assertion to the repository Translator before the Verifier can rewrite it", async () => {
+    const fixture = await createFixture("class GroupTest { /* FAIL_A */ }");
+    const model = new ScriptedChatModel([() => toolCall("run_function_group_tests", {}, "run-1")]);
+    const verify = createFunctionGroupVerifier(createLangChainFunctionGroupAgentHost({
+      model, resolveToolContext: fixture.resolveToolContext, handoffReproducedFailures: true, behaviorBatch: true,
+    }));
+    const result = await verify(fixture.requirementInput, "requirement-function-group", "verify");
+    expect(model.observations).toHaveLength(1);
+    const prompt = model.observations[0]!.map(message => JSON.stringify(message.content)).join("\n");
+    expect(prompt).toContain("Add a case for each material gap you can support");
+    expect(prompt).toContain("The immediate bug-found rule still applies");
+    expect(result).toMatchObject({ status: "failure", reason: "test-failed", issue: { kind: "translation" } });
+    expect(result.testEvidence?.runs.map(run => run.testCases)).toEqual(Array(2).fill([
+      { id: "GroupTest#requirement", status: "failed", message: expect.stringContaining("expected rejection") },
+    ]));
+  });
   it("accepts a no-bug report only after the Host revalidates every target", async () => {
     const fixture = await createFixture("class GroupTest { /* COVER_B COVER_C */ }");
     const events: AgentTraceEvent[] = [];
