@@ -1,0 +1,13 @@
+{
+  "repository": "forexplore-reference-java",
+  "language": "Java",
+  "languageVersion": "17+",
+  "sourceRoot": "src/main/java",
+  "testRoot": "src/test/java",
+  "build": "bash build.sh",
+  "test": "bash build.sh test",
+  "license": "MIT",
+  "dependencies": [],
+  "benchmarkIncluded": false,
+  "synthetic": true
+}
