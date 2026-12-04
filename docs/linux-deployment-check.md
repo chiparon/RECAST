@@ -13,6 +13,8 @@
 
 ## 部署后验收
 
+如果向量端点需要 Bearer 认证，在工作台进程配置 `CODE_INTELLIGENCE_EMBEDDING_API_KEY`。如果模型固定输出维度而不接受请求中的 `dimensions` 字段，设置 `CODE_INTELLIGENCE_EMBEDDING_SUPPORTS_DIMENSIONS=false`。对于需要自行鉴权的重排服务，可使用私有隧道或在内网反向代理上完成鉴权。
+
 在扩展宿主上运行 `npm run services:up`。应能完成 SQL 查询，外部模型端点应对实际输入返回预期维度的向量或有效评分。然后执行以下命令。
 
 ```bash

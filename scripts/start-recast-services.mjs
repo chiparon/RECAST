@@ -279,7 +279,7 @@ async function externalCheck(label, endpoint, model) {
 }
 const runtimeReady = ((embeddingEndpoint || await listening(embeddingPort)) && (rerankEndpoint || await listening(rerankPort))) || ensureEmbeddingRuntime();
 if (!runtimeReady) console.error('Local embedding and rerank servers cannot start without the inference runtime.');
-const modelHost = modelHostEnvironment();
+const modelHost = embeddingEndpoint && rerankEndpoint ? {} : modelHostEnvironment();
 
 const embedding = embeddingEndpoint ? await externalCheck('embedding', embeddingEndpoint, process.env.CODE_INTELLIGENCE_EMBEDDING_MODEL) :
   await step('embedding', embeddingPort, () => runtimeReady && launch('embedding', path.join('scripts', 'serve-local-embeddings.mjs'),

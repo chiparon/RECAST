@@ -17,3 +17,17 @@ it('checks actual vector dimensions, model identity and reranking response seman
   await check('rerank', {results: [{index: 0, relevance_score: 0.8}]});
   await expect(check('rerank', {results: []})).rejects.toThrow('score');
 });
+
+it('uses the configured embedding request and scopes its credential to that endpoint', async () => {
+  const env = { CODE_INTELLIGENCE_EMBEDDING_API_KEY: 'fixture', CODE_INTELLIGENCE_EMBEDDING_QUERY_PREFIX: 'query: ' };
+  await probeInference('embedding', 'http://embed.test', 'm', 1, async (_url, options) => {
+    expect(options.headers.authorization).toBe('Bearer fixture');
+    expect(options.redirect).toBe('error');
+    expect(JSON.parse(options.body)).toEqual({ model: 'm', input: ['query: readiness'], dimensions: 1, encoding_format: 'float' });
+    return Response.json({ data: [{ embedding: [1] }] });
+  }, env);
+  await probeInference('rerank', 'http://rank.test', 'm', 1, async (_url, options) => {
+    expect(options.headers.authorization).toBeUndefined();
+    return Response.json({ results: [{ index: 0, relevance_score: 1 }] });
+  }, env);
+});

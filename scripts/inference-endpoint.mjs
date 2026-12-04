@@ -6,11 +6,17 @@ export function externalEndpoint(value, port, route) {
   if (url.href !== `http://127.0.0.1:${port}${route}`) return url;
 }
 
-export async function probeInference(label, url, model, dimension, request = fetch) {
+export async function probeInference(label, url, model, dimension, request = fetch, environment = process.env) {
   if (!model?.trim()) throw new Error(`Configure the model identifier for the external ${label} endpoint.`);
   const embedding = label === 'embedding';
-  const payload = embedding ? { model, input: ['query: readiness'] } : { model, query: 'readiness', documents: ['ready'], top_n: 1 };
-  const response = await request(url, { method: 'POST', headers: { 'content-type': 'application/json' },
+  const payload = embedding ? { model, input: [`${environment.CODE_INTELLIGENCE_EMBEDDING_QUERY_PREFIX ?? ''}readiness`],
+    encoding_format: 'float', ...(environment.CODE_INTELLIGENCE_EMBEDDING_SUPPORTS_DIMENSIONS === 'false' ? {} : { dimensions: dimension }) }
+    : { model, query: 'readiness', documents: ['ready'], top_n: 1 };
+  const headers = { 'content-type': 'application/json' };
+  if (embedding && environment.CODE_INTELLIGENCE_EMBEDDING_API_KEY) {
+    headers.authorization = `Bearer ${environment.CODE_INTELLIGENCE_EMBEDDING_API_KEY}`;
+  }
+  const response = await request(url, { method: 'POST', headers,
     body: JSON.stringify(payload), redirect: 'error', signal: AbortSignal.timeout(15000) });
   if (!response.ok) throw new Error(`${label} inference returned HTTP ${response.status}`);
   const body = await response.json();
