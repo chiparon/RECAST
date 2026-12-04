@@ -30,6 +30,7 @@ import path from 'node:path';
 import { get } from 'node:http';
 import { createConnection as connectDatabase } from 'mysql2/promise';
 import { ensureDockerRuntime } from './docker-runtime.mjs';
+import { startSeekDbContainer } from './seekdb-container.mjs';
 import { externalEndpoint, probeInference } from './inference-endpoint.mjs';
 
 const npmCommand = process.platform === 'win32' ? 'npm.cmd' : 'npm';
@@ -259,10 +260,8 @@ const step = async (label, port, action) => {
 
 const seekdb = await step('SeekDB', seekdbPort, async () => {
   if (skipSeekDb || !['127.0.0.1', 'localhost', '::1'].includes(seekdbHost)) return undefined;
-  try { await ensureDockerRuntime(); }
+  try { await ensureDockerRuntime(); startSeekDbContainer(container); }
   catch (error) { console.error(`SeekDB: ${error.message}`); return false; }
-  const started = spawnSync('docker', ['start', container], { stdio: 'inherit' });
-  if (started.status !== 0) return false;
   return undefined;
 });
 
