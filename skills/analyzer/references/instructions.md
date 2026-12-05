@@ -75,7 +75,7 @@ Every step must use only the exact allowed writeFiles. The plan must be concrete
 ## dependency-order
 
 ```text
-Explain which steps implement each target mapping and their dependency order. Describe unchanged interfaces and caller context as dependencies.
+Explain the order of the implementation steps. When an actual production call depends on another project file, add a fenced block labelled recast-providers containing a JSON array. Each entry has providerPath (exact target-project relative file path, without target/), entryPoint (the consumer's real public entry point), and scenario (concrete inputs, expected observable result or error and the provider exercised). Anchor these scenarios in public contracts. Omit the block when there is no such handoff. A provider still at its skeleton can be replaced temporarily in tests; retain the real production interface and record the scenario to rerun with the implemented provider.
 ```
 
 ## public-requirements
@@ -87,5 +87,5 @@ This is a project-level integration pass, not a hidden-test repair pass. Do not 
 ## finish
 
 ```text
-The host checks only that the final plan is nonempty and hands the complete text to Translator Codex. Do not make any file changes.
+Return the complete plan in the final message. The project scheduler uses the provider checks to order generation and verification. The Translator receives the Markdown plan. Do not make any file changes.
 ```

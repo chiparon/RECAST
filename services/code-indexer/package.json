@@ -12,7 +12,9 @@
     "analyze-repository": "tsx src/repository-analysis-cli.ts"
   },
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./language-registry": "./src/language-registry.ts",
+    "./tree-sitter-indexer": "./src/tree-sitter-indexer.ts"
   },
   "types": "./src/index.ts",
   "dependencies": {

@@ -1,9 +1,10 @@
 import { mkdir } from "node:fs/promises";
-import { retainedTestDirectory } from "../test-artifacts.js";
+import { retainedTestDirectory, retainedTestRoot } from "../test-artifacts.js";
 import type { TestRetention } from "../../types.js";
 import { resolveSafePath } from "../tools/common.js";
 import { dirname } from "node:path";
 import { resolveTestEnvironment } from "./test-environment.js";
+import { resolveVerifierPython } from "./python-environment.js";
 import type {
   AgentTaskContext,
   ToolRuntimeContext,
@@ -22,13 +23,17 @@ export type ToolContextResolver = (
 export async function defaultToolContextResolver(
   taskContext: AgentTaskContext,
   retention?: TestRetention,
+  pythonInterpreter?: string,
 ): Promise<ToolRuntimeContext> {
   const directory = retention ? retainedTestDirectory(retention.id) : undefined;
   const testEnvironment = await resolveTestEnvironment(taskContext, directory);
+  if (testEnvironment.framework === "pytest") {
+    const env = pythonInterpreter ? { ...process.env, PYTHON_COMMAND: pythonInterpreter } : process.env;
+    testEnvironment.targetTest = {executable: await resolveVerifierPython(taskContext.targetProjectPath, env), args:["-m","pytest"]};
+  }
   if (retention) {
-    const key = directory!.split('/')[1];
     testEnvironment.testRoots = await Promise.all(testEnvironment.testRoots.map(async root => {
-      const owned = root.startsWith(directory! + '/') ? root : root + '/recast/' + key;
+      const owned = retainedTestRoot(directory!, root);
       await mkdir(resolveSafePath(taskContext.targetProjectPath, owned), { recursive: true });
       return owned;
     }));

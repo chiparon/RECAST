@@ -1,7 +1,20 @@
 import { describe, it, expect } from "vitest";
+import { assertIndependentTestSource } from "../tools/project-files.js";
 import { parseJacocoReport, parseExecutionErrors, parseSurefireReport, parseCobertura, parseIstanbul, parseJUnit, parseJUnitTestCases, parseNodeTests, parseNodeTestCases, parsePythonCoverage, parseTrx, parseTrxTestCases } from "./coverage-reports.js";
 const loc = (start: number, end = start) => ({ start: { line: start, column: 0 }, end: { line: end, column: 20 } });
 describe("framework coverage reports", () => {
+  it("attributes same-name Python methods to the actual owner and line", () => {
+    const methods = [{ name:"Incoming.run",start:2,end:4,bodyStart:3,nested:[] }, {name:"Outgoing.run",start:7,end:9,bodyStart:8,nested:[]}];
+    const report = JSON.stringify({files:{"dispatch.py":{executed_lines:[3,4], missing_lines:[8,9]}}});
+    const target = {path:"dispatch.py", name:"run"};
+    expect(parsePythonCoverage(report, "/project", {...target, signature:"Incoming.run", startLine:2},methods).executed).toBe(true);
+    expect(parsePythonCoverage(report, "/project", {...target, signature:"Outgoing.run", startLine:7},methods).executed).toBe(false);
+    expect(() => parsePythonCoverage(report, "/project",target,methods)).toThrow("uniquely");
+  });
+  it("keeps the live coverage recorder independent from generated assertions", () => {
+    expect(() => assertIndependentTestSource("test_route.py", "def test_public():\n    assert route('coverage.collector') == 3\n")).not.toThrow();
+    expect(() => assertIndependentTestSource("test_route.py", "from coverage.numbits import numbits_union\n")).toThrow("Host");
+  });
   it("returns per-run assertion identities and diagnostics for Agent debugging", () => {
     expect(parseJUnitTestCases('<testsuite name="Suite"><testcase name="ok"/><testcase classname="Thing" name="bad"><failure message="expected no effect">trace</failure></testcase><testcase name="skip"><skipped/></testcase></testsuite>')).toEqual([
       { id: "Suite#ok", status: "passed" }, { id: "Thing#bad", status: "failed", message: "expected no effect\ntrace" }, { id: "Suite#skip", status: "skipped" },

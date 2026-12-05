@@ -11,7 +11,8 @@
   "exports": {
     ".": "./src/index.ts",
     "./module-hierarchy-planner": "./src/module-hierarchy-planner.ts",
-    "./platform-path": "./src/platform-path.ts"
+    "./platform-path": "./src/platform-path.ts",
+    "./module-reranker": "./src/module-reranker.ts"
   },
   "types": "./src/index.ts",
   "dependencies": {

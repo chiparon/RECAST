@@ -30,6 +30,8 @@ import path from 'node:path';
 import { get } from 'node:http';
 import { createConnection as connectDatabase } from 'mysql2/promise';
 import { ensureDockerRuntime } from './docker-runtime.mjs';
+import { startSeekDbContainer } from './seekdb-container.mjs';
+import { externalEndpoint, probeInference } from './inference-endpoint.mjs';
 
 const npmCommand = process.platform === 'win32' ? 'npm.cmd' : 'npm';
 const runtimePackage = '@huggingface/transformers';
@@ -258,21 +260,32 @@ const step = async (label, port, action) => {
 
 const seekdb = await step('SeekDB', seekdbPort, async () => {
   if (skipSeekDb || !['127.0.0.1', 'localhost', '::1'].includes(seekdbHost)) return undefined;
-  try { await ensureDockerRuntime(); }
+  try { await ensureDockerRuntime(); startSeekDbContainer(container); }
   catch (error) { console.error(`SeekDB: ${error.message}`); return false; }
-  const started = spawnSync('docker', ['start', container], { stdio: 'inherit' });
-  if (started.status !== 0) return false;
   return undefined;
 });
 
-const runtimeReady = (await listening(embeddingPort) && await listening(rerankPort)) || ensureEmbeddingRuntime();
+const embeddingEndpoint = externalEndpoint(process.env.CODE_INTELLIGENCE_EMBEDDING_URL, embeddingPort, '/v1/embeddings');
+const rerankEndpoint = externalEndpoint(process.env.CODE_INTELLIGENCE_RERANK_URL, rerankPort, '/v1/rerank');
+async function externalCheck(label, endpoint, model) {
+  try {
+    await probeInference(label, endpoint, model, Number(process.env.CODE_INTELLIGENCE_SEEKDB_VECTOR_DIMENSION || 384));
+    results.push([label, endpoint.port || endpoint.protocol, 'ready (external inference)']);
+    return true;
+  } catch (error) {
+    results.push([label, endpoint.port || endpoint.protocol, `FAILED: ${error.message}`]);
+    return false;
+  }
+}
+const runtimeReady = ((embeddingEndpoint || await listening(embeddingPort)) && (rerankEndpoint || await listening(rerankPort))) || ensureEmbeddingRuntime();
 if (!runtimeReady) console.error('Local embedding and rerank servers cannot start without the inference runtime.');
-const modelHost = modelHostEnvironment();
+const modelHost = embeddingEndpoint && rerankEndpoint ? {} : modelHostEnvironment();
 
-const embedding = await step('embedding', embeddingPort, () => runtimeReady && launch('embedding', path.join('scripts', 'serve-local-embeddings.mjs'),
+const embedding = embeddingEndpoint ? await externalCheck('embedding', embeddingEndpoint, process.env.CODE_INTELLIGENCE_EMBEDDING_MODEL) :
+  await step('embedding', embeddingPort, () => runtimeReady && launch('embedding', path.join('scripts', 'serve-local-embeddings.mjs'),
   { FOREXPLORE_EMBEDDING_TOOLS: tools, FOREXPLORE_MODEL_CACHE: cache, FOREXPLORE_EMBEDDING_PORT: String(embeddingPort), ...modelHost }));
 
-const rerank = await step('rerank', rerankPort, () => {
+const rerank = rerankEndpoint ? await externalCheck('rerank', rerankEndpoint, process.env.CODE_INTELLIGENCE_RERANK_MODEL) : await step('rerank', rerankPort, () => {
   if (rerankModel !== defaultRerankModel) {
     console.error(`The managed reranker serves only ${defaultRerankModel}. Start a compatible custom service for ${rerankModel} on 127.0.0.1:${rerankPort} with /health and /v1/rerank, or unset FOREXPLORE_RERANK_MODEL to use the managed model.`);
     return false;

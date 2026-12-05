@@ -525,6 +525,7 @@ export default function App() {
       >
         {settingsOpen ? (
           <SettingsPanel
+            onConfigureVerifierEnvironment={() => bus.post({ type: 'CONFIGURE_VERIFIER_ENVIRONMENT' })}
             llm={payload.settings.llm}
             onBrowseReferenceFolders={() => browseReferenceFolders(bus)}
             modelKeyStatus={modelKeyStatus}

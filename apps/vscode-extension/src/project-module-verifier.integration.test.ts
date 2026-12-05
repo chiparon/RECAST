@@ -16,6 +16,9 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { ProjectPipelineModule } from './project-pipeline-types';
+import { resolveVerifierPython } from '@forexplore/translation-verifier-service/python-environment';
+import { readRetainedTestSuite } from '@forexplore/translation-verifier-service/test-artifacts';
+import { runRetainedSuiteReplay } from './project-integration-guards';
 
 type Verifier = typeof import('./project-module-verifier');
 type Completion = { content?: string; status?: number; body?: unknown; beforeReply?: () => void };
@@ -226,6 +229,139 @@ async function createHistoryView(): Promise<{ historyView: unknown; candidates: 
 
 const report = (value: Record<string, unknown>) => JSON.stringify(value);
 
+const toolReply = (name: string, args: Record<string, unknown>): Completion => ({
+  body: {
+    id: 'scripted-tool-' + name, object: 'chat.completion', created: 0, model: 'deepseek-test',
+    choices: [{ index: 0, finish_reason: 'tool_calls', message: { role: 'assistant', content: null,
+      tool_calls: [{ id: 'call_' + name, type: 'function', function: { name, arguments: JSON.stringify(args) } }],
+    } }],
+    usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+  },
+});
+
+it.for([false, true])('validates outputs in separate public modules and reports remaining scope (broken=%s)', { timeout: 30_000 }, async (broken, { skip }) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'recast-verifier-public-sample-'));
+  roots.push(root);
+  const pythonInterpreter = await resolveVerifierPython(root).catch(() => undefined);
+  if (!pythonInterpreter) {
+    skip('A Python Verifier runtime with pytest and coverage is required.');
+    return;
+  }
+  const apiFiles = ['pricing/shipments.py', 'pricing/rebates.py', 'pricing/notices.py'];
+  const [shipments, rebates, notices] = apiFiles as [string, string, string];
+  const targetPath = 'pricing/__init__.py';
+  const quote = 'rebates.calculate(5) returns 15 cents.';
+  const specification = [
+    'from pricing.shipments import calculate',
+    'from pricing.rebates import calculate',
+    'from pricing.notices import show',
+    'shipments.calculate(5) returns 25 cents.',
+    quote,
+    'notices.show(25) returns the exact message "Due: 25 cents".',
+  ].join('\n');
+  await mkdir(path.join(root, 'pricing'));
+  await Promise.all([
+    writeFile(path.join(root, targetPath), 'from . import notices, rebates, shipments\n__all__ = ["notices", "rebates", "shipments"]\n'),
+    writeFile(path.join(root, shipments), 'def calculate(weight):\n    return weight * 5\n'),
+    writeFile(path.join(root, rebates), `def calculate(count):\n    return count * ${broken ? 2 : 3}\n`),
+    writeFile(path.join(root, notices), 'def show(fee):\n    return f"Due: {fee} cents"\n\ndef preview(fee):\n    return str(fee)\n'),
+    writeFile(path.join(root, 'REQUIREMENTS.md'), specification),
+  ]);
+  const target = { id: 'pricing', name: 'Pricing', kind: 'module' as const, path: targetPath, signature: '',
+    language: 'Python' as const, module: { sourceFiles: [targetPath, ...apiFiles], coreApis: [], dependsOn: [] } };
+  const module: ProjectPipelineModule = {
+    id: 'pricing', name: 'Pricing', status: 'completed', candidates: [], dependsOn: [], target,
+    publicDeclarations: [notices + ' · preview · def preview(fee)'],
+    guidanceModules: apiFiles.map(file => ({ id: file, name: file, target: { ...target, path: file, module: { ...target.module, sourceFiles: [file] } } })),
+  };
+  const testSource = [
+    'from pricing import shipments, rebates, notices', '',
+    'def test_shipment():', '    assert shipments.calculate(5) == 25', '',
+    'def test_rebate():', '    assert rebates.calculate(5) == 15', '',
+    'def test_notice():', '    assert notices.show(25) == "Due: 25 cents"', '',
+  ].join('\n');
+  const testPath = 'tests/translation-verifier/test_contract.py';
+  const defect = {
+    verdict: 'bug-found', summary: 'The rebate charged 10 cents instead of 15.',
+    affectedTargets: [{ path: rebates, name: 'calculate', signature: 'calculate' }],
+    issue: { kind: 'translation', description: 'The returned rebate differs from the public contract.',
+      reproduction: { testId: 'tests.translation-verifier.test_contract#test_rebate', input: 'rebates.calculate(5)',
+        expected: '15 cents', requirementQuote: quote, requirementFile: 'REQUIREMENTS.md' } },
+  };
+  const server = await startModelServer([
+    toolReply('write_target_test', { path: testPath, content: testSource }),
+    toolReply('run_function_group_tests', {}),
+    { content: report(broken ? defect : { verdict: 'no-bug', summary: 'The three covered outputs match the contract.' }) },
+    ...(broken ? [{ content: report({ approved: true, note: 'The quoted scenario requires 15 cents.' }) }] : []),
+  ]);
+  const log: string[] = [];
+  try {
+    const verification = await verifier.verifyPipelineModule({
+      root, module, requirement: 'Implement the public pricing contract in REQUIREMENTS.md.',
+      publicContractDocuments: [{ path: 'REQUIREMENTS.md', text: specification }], publicBehavior: true,
+      model: { apiKey: 'sk-test-key', apiBase: server.apiBase, model: 'deepseek-test' },
+      candidates: [], signal: new AbortController().signal, pythonInterpreter, log: message => log.push(message),
+      budget: { maxDurationMs: 20_000, maxFeedbackRounds: 2 },
+    });
+    expect(verification.disposition).toBe(broken ? 'production-defect' : 'agent-uncertain');
+    expect(verification.result?.functions.map(item => item.target.path).sort()).toEqual([...apiFiles].sort());
+    expect(verification.result?.functions.every(item => item.executed)).toBe(true);
+    expect(verification.uncheckedBehaviors).toContain(notices + '#preview');
+    expect(log).toContain('公开行为需求验证抽样 3/4 个调用目标，涉及 3 个文件。');
+    if (broken) expect(verification.result?.testEvidence?.failures).toEqual(expect.arrayContaining([
+      expect.objectContaining({ message: expect.stringContaining('10 == 15') }),
+    ]));
+    else expect(verification.result?.status).toBe('success');
+  } finally { await server.close(); }
+});
+
+it('detects same-file Pytest deselection and skips through frozen verification and retained replay', { timeout: 45_000 }, async ({ skip }) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'recast-pytest-complete-'));
+  roots.push(root);
+  const pythonInterpreter = await resolveVerifierPython(root).catch(() => undefined);
+  if (!pythonInterpreter) {
+    skip('A Python Verifier runtime with pytest and coverage is required.');
+    return;
+  }
+  const module: ProjectPipelineModule = { id: 'pricing', name: 'Pricing', status: 'completed', candidates: [], dependsOn: [],
+    target: { id: 'pricing', name: 'Pricing', kind: 'module', path: 'price.py', language: 'Python', signature: 'total(n: int)',
+      module: { sourceFiles: ['price.py'], coreApis: ['total(n: int)'], dependsOn: [] } } };
+  const requirement = 'total(1) returns 3. total(2) returns 6.';
+  const signal = new AbortController().signal;
+  for (const outcome of ['deselected', 'skipped', 'failed', 'passed'] as const) {
+    await writeFile(path.join(root, 'price.py'), 'def total(n: int):\n    return ' + (outcome === 'passed' ? 'n * 3' : 'n + 2') + '\n');
+    // The unrelated, custom naming convention must still apply to both cases.
+    await writeFile(path.join(root, 'pytest.ini'), '[pytest]\npython_functions = check_*\n' + (outcome === 'deselected' ? 'addopts = -k control\n' : ''));
+    const body = ['import pytest', 'from price import total', '', 'def check_control():', '    assert total(1) == 3', '',
+      ...(outcome === 'skipped' ? ['@pytest.mark.skip(reason="not executed")'] : []),
+      'def check_contract():', '    assert total(2) == 6', ''].join('\n');
+    const report = await verifier.verifyPipelineModule({ root, module, requirement, candidates: [], signal, pythonInterpreter, log: () => {},
+      model: { apiKey: 'fixture', apiBase: 'https://example.test/v1', model: 'fixture' },
+      publicBehavior: true, behaviorBatch: true, frozenContractTests: true, repositoryContractSuite: true,
+      contractPublicRequirement: requirement, retainTests: { id: outcome },
+      contractTestDraft: { framework: 'pytest', bindingVersion: 1, files: [{ name: 'test_contract.py', content: body }],
+        scenarios: [{ input: 'total(2)', expected: '6', requirementQuote: 'total(2) returns 6.' }] } });
+    expect(report.disposition).toBe(outcome === 'passed' ? 'verified' : outcome === 'failed' ? 'production-defect' : 'test-environment');
+    const suite = await readRetainedTestSuite(root, outcome);
+    expect(suite?.testPaths).toHaveLength(1);
+    const replay = await runRetainedSuiteReplay(root, suite!, signal, pythonInterpreter);
+    expect(replay.success).toBe(outcome === 'passed');
+    expect(replay.exitCode).toBe(outcome === 'passed' ? 0 : outcome === 'failed' ? 1 : 3);
+    if (outcome === 'failed') {
+      expect(replay.cases?.failed).toEqual([expect.stringContaining('#check_contract')]);
+      expect(replay.cases?.passed).toEqual([expect.stringContaining('#check_control')]);
+      expect(report.result?.testEvidence?.failures[0]?.testId).toContain('#check_contract');
+    } else if (outcome === 'passed') {
+      expect(replay.cases?.passed).toEqual(expect.arrayContaining([
+        expect.stringContaining('#check_contract'), expect.stringContaining('#check_control'),
+      ]));
+    } else {
+      expect(replay.output).toContain('Frozen pytest cases were deselected, skipped, or did not execute:');
+      expect(replay.output).toContain('::check_contract');
+    }
+  }
+});
+
 describe('extension LangChain verification path', () => {
   it('verifies a module through the bundled framework Host and maps the model configuration', async () => {
     const root = await createProject('pass');
@@ -263,10 +399,12 @@ describe('extension LangChain verification path', () => {
       content: report({
         verdict: 'bug-found',
         summary: 'Discounts are not applied to the reported totals.',
-        issue: { kind: 'translation', description: 'Discounts must be strictly monotonic, but the failing assertion shows they are not.' },
+        issue: { kind: 'translation', description: 'Discounts must be strictly monotonic, but the failing assertion shows they are not.',
+          reproduction: { testId: 'OrderTest#discount', input: 'a larger discount at the same price', expected: 'a strictly smaller total',
+            requirementQuote: 'Discounts must be strictly monotonic.' } },
         affectedTargets: [{ path: 'src/Order.java', name: 'calculatePrice', signature: 'Order.calculatePrice' }],
       }),
-    }]);
+    }, { content: JSON.stringify({approved:true,note:'Strict monotonicity requires the comparative change claimed by the test.'}) }]);
     try {
       const verification = await verify({ root, apiBase: server.apiBase });
       expect(verification.disposition).toBe('production-defect');

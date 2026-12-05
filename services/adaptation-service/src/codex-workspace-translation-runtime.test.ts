@@ -161,26 +161,31 @@ setInterval(() => {}, 1000);`);
       const codex = join(scripts, "integration.mjs");
       await writeFile(codex, `#!/usr/bin/env node
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+if (process.argv[2] === 'sandbox') {
+ const { spawnSync } = await import('node:child_process');
+ const args = process.argv.slice(process.argv.indexOf('--') + 1);
+ const result = spawnSync(args[0], args.slice(1), { stdio: 'inherit' }); process.exit(result.status ?? 2);
+}
 if (process.argv[process.argv.indexOf('--sandbox') + 1] !== 'workspace-write') process.exit(12);
 if (!existsSync('target/src/Entry.java') || !existsSync('target/src/Storage.java') || existsSync('target/evaluation')) process.exit(13);
 if (process.argv.at(-1) !== '-') process.exit(16);
 const prompt = readFileSync(0, 'utf8');
 if (prompt.length < 32768 || !prompt.includes('END_OF_LONG_REQUIREMENT')) process.exit(17);
-if (!prompt.includes('one coding session') || !prompt.includes('assertion-based integration checks')) process.exit(14);
+if (!prompt.includes('assembled project for release') || !prompt.includes('assertion-based integration checks')) process.exit(14);
 if (/AssetUpgradeService|AttachmentIntakeService|OrderPluginBridge|ReconciliationOrchestrator/.test(prompt)) process.exit(15);
-if (!prompt.includes('PUBLIC_INVARIANT') || !prompt.includes('cite its public requirement file') || !prompt.includes('assumptions and unresolved ambiguity')) process.exit(18);
+if (!prompt.includes('PUBLIC_INVARIANT') || !prompt.includes('cite the public passage or example') || !prompt.includes('Leave unspecified details open')) process.exit(18);
 if (/TRANSPORT_ONLY_FAILURE_MESSAGE|OLD_MODULE_PLAN|host-failure-review|integration-host-facts|integration-verifier-tests/.test(prompt)) process.exit(19);
 if (existsSync('history-view/integration-host-facts.json') || existsSync('history-view/integration-host-failure-review.json') || existsSync('history-view/integration-verifier-tests') || existsSync('CODEX_IMPLEMENTATION_PLAN.json')) process.exit(20);
 if (!prompt.includes('Host build entry:')) process.exit(21);
 mkdirSync('.agent-tmp/integration-checks');
 writeFileSync('.agent-tmp/integration-checks/coverage.md', 'public requirement -> expected -> assertion');
 writeFileSync('.agent-tmp/integration-checks/execution.log', 'node checks.js: exit=0 assertions=1');
-writeFileSync('.agent-tmp/integration-checks/checks.js', 'assert(true);');
+writeFileSync('.agent-tmp/integration-checks/checks.mjs', "import { readFileSync } from 'node:fs'; if (!readFileSync('src/Entry.java','utf8').includes('Storage storage;')) { console.error('RECAST_ASSERTION_FAILED'); process.exit(1); }");
 writeFileSync('.agent-tmp/check.js', 'scratch check');
 writeFileSync('target/src/Entry.java', 'class Entry { Storage storage; }');
 writeFileSync('target/src/Storage.java', 'class Storage { int value = 42; }');
 writeFileSync('target/src/Integration.java', 'class Integration { }');
-writeFileSync(process.argv[process.argv.indexOf('--output-last-message') + 1], JSON.stringify({ summary: 'Repaired the call chain; integration checks passed.' }));
+writeFileSync(process.argv[process.argv.indexOf('--output-last-message') + 1], JSON.stringify({ summary: 'Repaired the call chain; integration checks passed.', findings: [{requirement:'Entry uses Storage',files:['src/Entry.java','src/Storage.java','src/Integration.java'],check:'checks.mjs'}] }));
 `);
       await chmod(codex, 0o755);
       const runtime = new CodexWorkspaceTranslationRuntime({ workspaceRoot: root,
@@ -386,10 +391,12 @@ if (!existsSync('CODEX_IMPLEMENTATION_PLAN.json') && !existsSync('CODEX_IMPLEMEN
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 const output = process.argv[process.argv.indexOf('--output-last-message') + 1];
 const prompt = readFileSync(0, 'utf8');
+const planFile = ['CODEX_IMPLEMENTATION_PLAN.md', 'CODEX_IMPLEMENTATION_PLAN.json'].find(file => existsSync(file));
+const selectedReferences = planFile ? readFileSync(planFile, 'utf8') : prompt;
 for (const prefix of ['candidate-1','candidate-2','candidate-3']) {
-  if (!prompt.includes(prefix) || !readFileSync('history-view/source/' + prefix + '/Same.cs', 'utf8').includes(prefix.at(-1))) process.exit(10);
+  if (!selectedReferences.includes(prefix) || !readFileSync('history-view/source/' + prefix + '/Same.cs', 'utf8').includes(prefix.at(-1))) process.exit(10);
 }
-if (!existsSync('CODEX_IMPLEMENTATION_PLAN.json') && !existsSync('CODEX_IMPLEMENTATION_PLAN.md')) {
+if (!planFile) {
   writeFileSync(output, JSON.stringify({summary:'combine three behaviors', mappings:[1,2,3].map(i=>({source:'candidate-'+i+'/Same.cs',targetPath:'src.cs',targetSymbol:'Answer'})), dependencies:[],steps:[{id:'implement',description:'combine the behaviors',files:['src.cs'],dependsOn:[]}]}));
 } else {
   writeFileSync('target/src.cs','class Target { public int Answer() => 6; }');
@@ -696,7 +703,11 @@ if (readFileSync(0, 'utf8').includes('You are the Analyzer Codex')) {
     }
   });
 
-  it("extracts a plan nested in Codex JSONL assistant events", async () => {
+  it.each([
+    { codes: [], status: "accepted" },
+    { codes: [-1, 0], status: "accepted" },
+    { codes: [-1, -1], status: "fallback" },
+  ])("handles a JSONL Analyzer plan with command results $codes as $status", async ({codes, status}) => {
     const root = await mkdtemp(join(tmpdir(), "codex-runtime-jsonl-test-"));
     const scripts = await mkdtemp(join(tmpdir(), "codex-jsonl-script-test-"));
     try {
@@ -711,7 +722,10 @@ if (!prompt.includes('You are the Analyzer Codex')) {
   writeFileSync('target/src.cs', 'class Target { public int Answer() => 42; }\\n');
   console.log(JSON.stringify({ type:'item.completed', item:{ type:'agent_message', text:'Implemented Answer.' } }));
 }
-else console.log(JSON.stringify({ type:'item.completed', item:{ type:'agent_message', text: JSON.stringify(plan) } }));
+else {
+  for (const exit_code of ${JSON.stringify(codes)}) console.log(JSON.stringify({ type:'item.completed', item:{ type:'command_execution', command:'type target/src.cs', exit_code } }));
+  console.log(JSON.stringify({ type:'item.completed', item:{ type:'agent_message', text: JSON.stringify(plan) } }));
+}
 `);
       await chmod(codex, 0o755);
       const runtime = new CodexWorkspaceTranslationRuntime({
@@ -727,7 +741,9 @@ else console.log(JSON.stringify({ type:'item.completed', item:{ type:'agent_mess
       });
       const completed = await eventually(() => runtime.get(run.id), value => ["completed", "failed", "cancelled"].includes(value.status));
       expect(completed.status).toBe("completed");
-      expect(completed.agent?.stages?.find(stage => stage.stage === "analyzer")?.analyzerStatus).toBe("accepted");
+      const analyzer = completed.agent?.stages?.find(stage => stage.stage === "analyzer");
+      expect(analyzer?.analyzerStatus).toBe(status);
+      if (status === "fallback") expect(analyzer?.analyzerFallbackReason).toContain("2 条工作区命令全部失败");
       expect(await readFile(join(root, "src.cs"), "utf8")).toContain("Answer() => 42");
       await runtime.shutdown();
     } finally {
@@ -735,10 +751,12 @@ else console.log(JSON.stringify({ type:'item.completed', item:{ type:'agent_mess
     }
   });
 
-  it("does not pass a global CODEX_MODEL into the experiment child", async () => {
+  it("does not pass the host model or Windows desktop Core identity into the experiment child", async () => {
     const root = await mkdtemp(join(tmpdir(), "codex-runtime-env-test-"));
     const scripts = await mkdtemp(join(tmpdir(), "codex-env-script-test-"));
     const previousModel = process.env.CODEX_MODEL;
+    const previousCore = process.env.CODEX_WINDOWS_REGISTERED_CORE;
+    process.env.CODEX_WINDOWS_REGISTERED_CORE = "1";
     process.env.CODEX_MODEL = "personal-only-model";
     try {
       await writeFile(join(root, "src.cs"), "class Target { }\n");
@@ -746,7 +764,7 @@ else console.log(JSON.stringify({ type:'item.completed', item:{ type:'agent_mess
       await writeFile(codex, `#!/usr/bin/env node
 import { readFileSync, writeFileSync } from 'node:fs';
 const output = process.argv[process.argv.indexOf('--output-last-message') + 1];
-const answer = process.env.CODEX_MODEL === undefined ? 42 : 0;
+const answer = process.env.CODEX_MODEL === undefined && (process.platform !== 'win32' || !process.env.CODEX_WINDOWS_REGISTERED_CORE) ? 42 : 0;
 writeFileSync('target/src.cs', 'class Target { public int Answer() => ' + answer + '; }\\n');
 writeFileSync(output, 'done');
 `);
@@ -770,6 +788,8 @@ writeFileSync(output, 'done');
     } finally {
       if (previousModel === undefined) delete process.env.CODEX_MODEL;
       else process.env.CODEX_MODEL = previousModel;
+      if (previousCore === undefined) delete process.env.CODEX_WINDOWS_REGISTERED_CORE;
+      else process.env.CODEX_WINDOWS_REGISTERED_CORE = previousCore;
       await Promise.all([rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }), rm(scripts, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })]);
     }
   });

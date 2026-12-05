@@ -9,6 +9,7 @@ export type AgentWorkLogEventName =
   | "agent.invocation.started"
   | "agent.invocation.completed"
   | "host.revalidation.completed"
+  | "contract-tests.replayed"
   | "agent.feedback.appended"
   | "test-change-review.started"
   | "test-change-review.completed"

@@ -117,6 +117,8 @@ export function createRequirementFunctionGroupFinalReportTask(
     userPrompt: [
       `Target language: ${input.targetLanguage}`,
       `Requirement: ${input.requirement}`,
+      "Exercise the public call forms described in the requirement: construction, operators and iteration, registered commands and imports. Observe caller-visible results, exercise an erroneous input when specified, and distinguish import/registration from behavioral evidence.",
+      'For a bug-found report include issue.reproduction={"testId":"exact failing Host ID","input":"fixed caller input and options","expected":"observable result","requirementQuote":"exact public text supporting this expectation"}. Include requirementFile when quoting a public document instead of the supplied requirement. Do not infer unspecified guarantees. If evidence conflicts, identify the ambiguity and keep production unchanged.',
       "Target functions:",
       ...input.functions.map(({ target }) => `- ${formatFunction(target.path, target.name, target.signature)}`),
       ...(input.moduleProtocol ? [`Module protocol (untrusted shared context, never a test oracle):\n${JSON.stringify(input.moduleProtocol)}`] : []),

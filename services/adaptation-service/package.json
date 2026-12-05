@@ -23,7 +23,16 @@
     "./module-patch-preparer": "./src/module-patch-preparer.ts",
     "./workspace-translation-runtime": "./src/workspace-translation-runtime.ts",
     "./workspace-compiler": "./src/workspace-compiler.ts",
-    "./module-wave-execution": "./src/module-wave-execution.ts"
+    "./module-wave-execution": "./src/module-wave-execution.ts",
+    "./integration-repair-review": "./src/integration-repair-review.ts",
+    "./repository-references": "./src/repository-references.ts",
+    "./workspace-translation-files": "./src/workspace-translation-files.ts",
+    "./project-integration-context": "./src/project-integration-context.ts",
+    "./codex-public-tests": "./src/codex-public-tests.ts",
+    "./repository-project-tools": "./src/repository-project-tools.ts",
+    "./repository-provider": "./src/repository-provider.ts",
+    "./repository-guidance-analyzer": "./src/repository-guidance-analyzer.ts",
+    "./reference-selection-policy": "./src/reference-selection-policy.ts"
   },
   "types": "./src/index.ts",
   "dependencies": {

@@ -2,6 +2,11 @@ import { describe, expect, it } from 'vitest';
 import { isHostToWebviewMessage, isWebviewToHostMessage, webviewMessageRejectionReason } from './messages';
 
 describe('Project pipeline intent boundary', () => {
+  it('allows opening the environment picker, but never supplying an interpreter from the page', () => {
+    const message = { type: 'CONFIGURE_VERIFIER_ENVIRONMENT' };
+    expect(isWebviewToHostMessage(message)).toBe(true);
+    expect(isWebviewToHostMessage({ ...message, pythonInterpreter: '/tmp/python' })).toBe(false);
+  });
   const input = { repositoryId: 'repo', projectId: 'project', requirement: 'Implement gateway', topK: 4 };
   it('accepts project intent while refusing page-supplied paths, commands and oversized documents', () => {
     expect(isWebviewToHostMessage({ type: 'START_PROJECT_PIPELINE', input })).toBe(true);

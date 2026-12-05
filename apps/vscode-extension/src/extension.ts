@@ -7,6 +7,7 @@ import { HistoryImportTasks } from './history-import-tasks';
 import { ConfiguredModelReranker } from './model-reranker';
 import { WorkspaceTranslationHost } from './workspace-translation-host';
 import { ProjectPipelineHost } from './project-pipeline-host';
+import { configureVerifierEnvironment } from './verifier-environment';
 import { prepareDirectModuleTranslationScope, prepareModuleTranslationScope } from './module-translation-handoff';
 import { localFetch } from './local-fetch';
 import { createHash } from 'node:crypto';
@@ -350,6 +351,7 @@ export function activate(context: vscode.ExtensionContext): void {
   context.subscriptions.push(
     output,
     vscode.commands.registerCommand('forexplore.savePanelSettings', () => { publish({ type: 'REQUEST_SETTINGS_SAVE' }); }),
+    vscode.commands.registerCommand('forexplore.configureVerifierEnvironment', configureVerifierEnvironment),
     services,
     vscode.workspace.onDidChangeWorkspaceFolders(() => {
       // The explicit import owns the cancellable scan. A second automatic
@@ -836,6 +838,9 @@ async function handlePanelMessage(
       if (historyImportTasks) publish({ type: 'HISTORY_IMPORT_TASKS', tasks: historyImportTasks.snapshot() });
       await publishModelKeyStatus(host.context);
       await projectPipelineHost?.restore();
+      return;
+    case 'CONFIGURE_VERIFIER_ENVIRONMENT':
+      await configureVerifierEnvironment();
       return;
     case 'CONFIGURE_MODEL_KEY':
     case 'CLEAR_MODEL_KEY':

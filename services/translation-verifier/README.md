@@ -6,6 +6,8 @@
 
 ## Host Layout
 
+Python verification needs a working interpreter, `pytest`, `pytest-cov` (including `coverage`), and the project's runtime dependencies. Set `PYTHON_COMMAND` to the interpreter executable to pin it. Otherwise the Host checks the project `.venv`, active virtual environment, RECAST verifier environment, Conda and PATH. The RECAST venv lives under `%LOCALAPPDATA%/recast/verifier-tools/python` on Windows and `$XDG_CACHE_HOME/recast/verifier-tools/python` (default `~/.cache/recast/verifier-tools/python`) on Unix. Before invoking the model the Host checks imports, the required Python version and static runtime dependencies in `pyproject.toml`, without installing the candidate. Other dependency formats still need to be provisioned separately.
+
 The Host code is organized by responsibility, with tests beside the implementation:
 
 | Directory | Owns |

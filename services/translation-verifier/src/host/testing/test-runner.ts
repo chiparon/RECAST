@@ -1,11 +1,14 @@
 import { prepareNativeTests, parseGcovReports } from "../native-test.js";
 import { createHash, randomUUID } from "node:crypto";
 import { spawn, execFile } from "node:child_process";
-import { copyFile, mkdir, readdir, readFile, writeFile, rm, stat, lstat } from "node:fs/promises";
+import { copyFile, mkdir, readdir, readFile, writeFile, rm, lstat } from "node:fs/promises";
+import { reportIdentity } from "./test-case-reports.js";
 import { realpathSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { promisify } from "node:util";
+import { assertIndependentTestSource } from "../tools/project-files.js";
 import { targetProcessCommand } from "./process-command.js";
+import { completePytest, ordinaryPytest } from "./complete-pytest.js";
 import { parseJacocoReport, parseExecutionErrors, parseSurefireReport, parseCobertura, parseIstanbul, parseJUnit, parseNodeTests, parsePythonCoverage, parseTrx, parseJUnitTestCases, parseNodeTestCases, parseTrxTestCases, jsonReport, type PythonFunction } from "./coverage-reports.js";
 import { MAX_TEST_OUTPUT_CHARS, assertTestPath, relativePath, readProjectFile, resolveSafePath, type FunctionGroupTestRun, type FunctionGroupTestRunner, type ToolContext, type TargetTestResult, type TargetCoverageResult, type TestSummary } from "../tools/common.js";
 import type { TargetFunctionCoverage, VerificationFunction, VerificationReason, VerificationTestCase } from "../../types.js";
@@ -59,7 +62,13 @@ export async function resolveTestPaths(
   const paths = new Set<string>();
   for (const selection of selected) {
     context.budget?.assertActive();
-    if (!selection.directory) { paths.add(selection.path); continue; }
+    if (!selection.directory) {
+      if (context.runtime.testRunner === "pytest" && selection.path.endsWith(".py")) {
+        assertIndependentTestSource(selection.path, await readProjectFile(root, selection.path));
+      }
+      paths.add(selection.path);
+      continue;
+    }
     const discovered: string[] = [];
     const visit = async (path: string): Promise<void> => {
       context.budget?.assertActive();
@@ -69,8 +78,11 @@ export async function resolveTestPaths(
       if (info.isSymbolicLink() || (info.isFile() && info.nlink > 1)) throw new Error(`Linked test paths are not allowed: ${path}`);
       if (info.isDirectory()) {
         for (const name of (await readdir(absolute)).sort()) await visit(relativePath(`${path}/${name}`, "test path"));
-      } else if (info.isFile() && await isTestFile(context.runtime.testRunner, path, () => readProjectFile(root, path))) {
-        discovered.push(path);
+      } else if (info.isFile()) {
+        if (context.runtime.testRunner === "pytest" && path.endsWith(".py")) {
+          assertIndependentTestSource(path, await readProjectFile(root, path));
+        }
+        if (await isTestFile(context.runtime.testRunner, path, () => readProjectFile(root, path))) discovered.push(path);
       }
     };
     await visit(selection.path);
@@ -79,7 +91,7 @@ export async function resolveTestPaths(
   return [...paths];
 }
 
-async function isTestFile(runner: RunnerContext["runtime"]["testRunner"], path: string, read: () => Promise<string>): Promise<boolean> {
+export async function isTestFile(runner: RunnerContext["runtime"]["testRunner"], path: string, read: () => Promise<string>): Promise<boolean> {
   const name = path.slice(path.lastIndexOf("/") + 1);
   if (runner === "jest" || runner === "vitest") {
     if (/\.d\.(?:ts|mts|cts)$/.test(name)) return false;
@@ -206,7 +218,13 @@ async function runTestsForSubjects(
   const coverageRun = await prepareCoverage(context, testPaths, subjects);
   try {
     const { executable } = context.runtime.targetTest;
-    const args = [...context.runtime.targetTest.args, ...coverageRun.args];
+    const baseArgs = context.runtime.targetTest.args;
+    const strictPytest = context.runtime.testRunner === "pytest" && context.frozenContractTests;
+    const standardPytest = context.runtime.testRunner === "pytest" && baseArgs[0] === "-m" && baseArgs[1] === "pytest";
+    const invocation = strictPytest || standardPytest
+      ? ["-c", strictPytest ? completePytest : ordinaryPytest, ...baseArgs.slice(2)]
+      : baseArgs;
+    const args = [...invocation, ...coverageRun.args];
     const timeoutMs = Math.min(context.runtime.targetTest.timeoutMs ?? 300_000, context.budget?.remainingMs() ?? Number.POSITIVE_INFINITY);
     if (!executable || executable.includes("\0") || args.some((arg) => arg.includes("\0")) || !Number.isInteger(timeoutMs) || timeoutMs <= 0) {
       throw new Error("Host target test command is invalid.");
@@ -257,6 +275,7 @@ async function runTestsForSubjects(
     });
     context.budget?.assertActive();
     const evidence = await collectCoverage(context, coverageRun, subjects);
+    if (strictPytest && processResult.exitCode !== 0 && processResult.exitCode !== 1) evidence.executionErrors++;
     const status = processResult.timedOut || processResult.exitCode !== 0 || evidence.executionErrors > 0 || (evidence.tests?.failed ?? 0) > 0 || evidence.tests?.executed === 0 ? "failure" as const : "success" as const;
     const failures = status === "failure" ? [{
       message: [processResult.stderr, processResult.stdout].filter(Boolean).join("\n") || "Target tests failed.",
@@ -307,16 +326,6 @@ function dotnetProject(context: RunnerContext): string {
   const projects = context.runtime.targetTest.args.filter(arg => /\.csproj$/i.test(arg)).map(path => path.replaceAll("\\", "/"));
   if (projects.length !== 1) throw new Error("C# coverage requires exactly one bound test project.");
   return projects[0]!;
-}
-
-async function reportIdentity(path: string): Promise<string | undefined> {
-  try {
-    const value = await stat(path, { bigint: true });
-    return value.isFile() ? `${value.ino}:${value.size}:${value.mtimeNs}:${value.ctimeNs}` : undefined;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-    throw error;
-  }
 }
 
 async function directoryEntries(path: string): Promise<string[]> {

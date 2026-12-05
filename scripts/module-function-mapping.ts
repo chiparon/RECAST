@@ -27,8 +27,15 @@ export function discoverExecutableFunctions(fileContents: Readonly<Record<string
     const tree = parser.parse((offset) => content.slice(offset, offset + 8192));
     for (const declaration of index.declarations) {
       if (!["method", "function"].includes(declaration.kind)) continue;
-      if (/\b(?:private|protected|internal)\b/.test(declaration.signature) ||
-        declaration.name.startsWith("_") && !declaration.isExported && !/\bpublic\b/.test(declaration.signature)) continue;
+      // Python invokes data-model methods through public expressions such as
+      // Queue(), iter(queue) and item in queue. Private classes and ordinary
+      // underscored helpers remain implementation details.
+      const python = language.languageId === "python";
+      const owners = declaration.qualifiedName.split(".").slice(0, -1);
+      const publicProtocol = python && owners.length > 0 && /^__[a-z][a-z0-9_]*__$/.test(declaration.name);
+      if (python && owners.some(name => name.startsWith("_"))) continue;
+      if (!python && /\b(?:private|protected|internal)\b/.test(declaration.signature) ||
+        declaration.name.startsWith("_") && !declaration.isExported && !publicProtocol && !/\bpublic\b/.test(declaration.signature)) continue;
       const range = declaration.sourceRange;
       // Local/anonymous implementations are exercised through their public factory.
       if (index.declarations.some(owner => ["method", "function", "constructor"].includes(owner.kind) &&
@@ -57,7 +64,7 @@ export function discoverExecutableFunctions(fileContents: Readonly<Record<string
       const qualifiers = native ? node.childForFieldName('declarator')?.namedChildren.filter(child => ['type_qualifier', 'ref_qualifier'].includes(child.type)).map(child => child.text).join(' ') : '';
       functions.push({ path, name: native ? declaration.name.split('::').at(-1)! : declaration.name,
         signature: (native ? declaration.qualifiedName.replaceAll('::', '.') : declaration.qualifiedName) + (siblings.length > 1 && parameters ? parameters + (qualifiers ? ` ${qualifiers}` : '') : ""),
-        ...(native ? { startLine: range.startLine } : {}) });
+        ...(native || python ? { startLine: range.startLine } : {}) });
     }
   }
   return deduplicateFunctions(functions);

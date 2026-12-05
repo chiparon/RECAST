@@ -18,6 +18,7 @@ import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { waitForExtensionStartup } from './extension-startup.mjs';
 import { ensureDockerRuntime } from './docker-runtime.mjs';
+import { startSeekDbContainer } from './seekdb-container.mjs';
 import { inferEmbeddingVariant } from './embedding-identity.mjs';
 import { createConnection as connectDatabase } from 'mysql2/promise';
 
@@ -155,18 +156,6 @@ function ensureCommand(command, args = ['--version']) {
     throw new Error(`Required command '${command}' is not available on PATH.`);
   }
   return result;
-}
-
-function existingContainerState(name) {
-  const inspected = spawnSync('docker', ['inspect', '--format', '{{.State.Status}}', name], {
-    cwd: repoRoot,
-    env: process.env,
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'ignore'],
-  });
-  if (inspected.error || inspected.status !== 0) return undefined;
-  const state = inspected.stdout.trim();
-  return state || undefined;
 }
 
 function ensureVsCodeExtension(extensionId) {
@@ -338,30 +327,13 @@ async function startSeekDb(options) {
     return false;
   }
 
-  // The container name is deliberately stable so other RECAST processes can
-  // share the same SeekDB instance. Compose exits with a name-conflict error
-  // when that instance already exists, even when it is healthy. Reuse it first;
-  // only ask Compose to create a container when Docker has no such container.
-  const existing = existingContainerState('forexplore-seekdb');
-  if (existing === 'running') {
-    console.log('SeekDB container forexplore-seekdb already exists; reusing it.');
+  try {
+    startSeekDbContainer();
     return true;
-  }
-  if (existing) {
-    const started = runSync('docker', ['start', 'forexplore-seekdb']);
-    if (started === 0) {
-      console.log(`SeekDB container forexplore-seekdb was ${existing}; started it.`);
-      return true;
-    }
-    console.warn(`SeekDB container forexplore-seekdb exists but could not be started (state: ${existing}).`);
+  } catch (error) {
+    console.warn(error.message);
     return false;
   }
-  const status = runSync('docker', ['compose', '-f', composeFile, 'up', '-d']);
-  if (status !== 0) {
-    console.warn(`SeekDB startup failed with exit code ${status}. Code intelligence will report fetch failures.`);
-    return false;
-  }
-  return true;
 }
 
 

@@ -5,6 +5,7 @@ import { AsyncLocalStorageProviderSingleton } from '@langchain/core/singletons';
 export interface ProjectPipelineGraphSteps {
   prepare(): Promise<number>;
   moduleCompleted(index: number): boolean;
+  nextModule?(): number;
   retrieve(index: number): Promise<void>;
   generate(index: number): Promise<void>;
   prepareIntegration(): number;
@@ -44,6 +45,7 @@ export function createProjectPipelineGraph(steps: ProjectPipelineGraphSteps) {
   return new StateGraph(ExecutionState)
     .addNode('prepareOrRestore', node(async () => ({ moduleCount: await steps.prepare(), moduleIndex: 0, validationAttempt: 0 })))
     .addNode('selectModule', node(state => {
+      if (steps.nextModule) return { moduleIndex: steps.nextModule() };
       let moduleIndex = state.moduleIndex;
       while (moduleIndex < state.moduleCount && steps.moduleCompleted(moduleIndex)) moduleIndex++;
       return { moduleIndex };

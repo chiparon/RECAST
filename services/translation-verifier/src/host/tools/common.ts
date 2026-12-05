@@ -113,9 +113,17 @@ export type ToolRuntimeContext = AgentTaskContext & {
 };
 
 export type ToolContext = {
+  /** Original public requirements used to bind a parallel test draft, without scheduling context. */
+  contractPublicRequirement?: string;
+  allowPartialTargetEvidence?: boolean;
+  handoffReproducedFailures?: boolean;
+  behaviorBatch?: boolean;
+  frozenContractTests?: boolean;
   budget?: AgentRunBudget;
   state?: ToolState;
   recordArtifacts?: () => Promise<void>;
+  onTestWritten?(file: import("./write-target-test.js").TestWriteReceipt): void;
+  reviewExpectation?(evidence: string): Promise<{ approved: boolean; note: string }>;
   testHistory?: import("../verification/test-history.js").TestHistory;
   runtime: ToolRuntimeContext;
   runner: BoundTestRunner;

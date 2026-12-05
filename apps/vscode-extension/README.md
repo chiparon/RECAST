@@ -4,6 +4,14 @@ ForeXplore 将企业已有实现作为迁移证据：导入历史仓与目标代
 
 单模块兼容 `translate` 策略的既有验收边界是 Java → C#。整个项目入口使用下述 Codex 流水线，实际目标语言能力取决于模型、编译器和 Verifier；候选排序分不代表正确率。
 
+## Python 验证环境
+
+工作台 → 设置 → 验证环境 · Python → **选择或检查 Python 环境**。通常不必配置：若已设置 `PYTHON_COMMAND`，RECAST 优先使用它；否则优先找项目的 `.venv`，再检查已激活的环境、本机已有的 RECAST 验证环境及系统路径。首次使用可选“检查项目验证环境”，选择目标项目目录，查看实际使用的解释器或缺失的依赖。检查本身不安装软件。
+
+要指定环境，选“选择 Python 解释器文件”，或在 VS Code 用户设置中填写 `forexplore.verifier.pythonPath`（解释器文件的绝对路径）。这项选择优先于环境变量，仅在当前机器生效。选错时会显示原因，不会偷偷改用另一个 Python。选“恢复自动发现”即可清除。每次开始或恢复 Python 项目运行时，工作台都会在代码生成前检查 pytest、pytest-cov、coverage，以及目标目录 `pyproject.toml` 中声明的 Python 版本和主依赖。例如检查报告缺 pytest-cov，就在所选环境安装 pytest-cov 后重新检查。
+
+模块验证、最终复核和交付测试重放沿用本次选定的解释器。分发扩展或交付测试时无需复制虚拟环境；换一台机器可以重新选择。命令行运行 benchmark 或独立重放交付测试时，可以用 `PYTHON_COMMAND` 做同样的选择。
+
 ## 需求驱动流水线
 
 工作台默认执行“整个项目”：导入历史仓和目标骨架，从左侧选择目标项目，再输入完整需求文档即可启动，无需逐个选择模块。需求可直接输入、粘贴，或导入 UTF-8 TXT / Markdown，最多 8000 字；过长文件会报错并保留原文。“单模块调试”保留原有模块、类或方法的独立执行方式。
@@ -14,7 +22,7 @@ ForeXplore 将企业已有实现作为迁移证据：导入历史仓与目标代
 
 运行记录与 Markdown 验收报告持续落盘。输出区可打开生成项目、查看差异、查看报告，或导出 Markdown / JSON。报告包含需求原文、模块追溯、历史版本、生成计划、真实编译与测试输出、审阅决定和运行事件。未采集覆盖率时明确标为未采集；最终模块 Verifier 或已配置固定测试尚未完整通过时，只声明编译通过。扩展重启后运行标为中断，保留输出和报告。点击“继续任务”可复用原运行和独立输出；“重试此模块”会重跑该模块及受影响的后续模块，保留无关的已完成模块，最终联合验证仍会重新执行。恢复前检查文件快照，拒绝复用已被外部修改的输出；重新开始则创建新的独立副本。
 
-项目全自动生成直接调用现有 Codex Runtime；检索与建模沿用本机后端。模型配置和 API Key 使用右上角设置，Codex CLI 及所选模型接口需要在本机可用。可通过 ADAPTATION_CODEX_COMMAND / ADAPTATION_CODEX_HOME 指定运行时。编译与固定验收只取用户级设置。完整链路、验收边界和验证方式见 [项目流水线说明](../../docs/project-pipeline-validation.md)。
+项目全自动生成直接调用现有 Codex Runtime；检索与建模沿用本机后端。模型配置和 API Key 使用右上角设置，Codex CLI 及所选模型接口需要在本机可用。可通过 ADAPTATION_CODEX_COMMAND / ADAPTATION_CODEX_HOME 指定运行时。编译与固定验收只取用户级设置。完整链路、验收边界和验证方式见 [项目流水线说明](https://github.com/chiparon/weichai/blob/main/docs/project-pipeline-validation.md)。
 
 固定高度的运行日志窗口显示检索、审阅、生成、修复和验收的实际状态。项目运行由宿主推送进度；单模块调试每 1.5 秒读取运行状态。上翻日志暂停自动跟随，点击“跟随最新”恢复。运行期间锁定输入和工程导航，可取消整个项目任务；失败时输出与报告保留以便检查。打开设置再返回会保留需求正文。
 
@@ -263,7 +271,7 @@ npm run test:integration --workspace forexplore-vscode
 
 保存设置时只扫描新添加的仓库，已有仓库通过“刷新此仓库”检查变化。普通刷新在内容未变化时复用原 revision 和 Summary。“重新解析模块”按当前策略重新建模；小项目可使用已配置 Agent，大项目使用离线结构分组。“重试解析 / 同步”在仅投影失败时不重复建模。历史版本展示保持只读。本地 .forexplore/module-summary.json 不参与当前模块树构建。
 
-SeekDB 按行数和数据大小分批写入，项目 Summary 只替换自身的模块检索文档。宿主控制台中的 `[forexplore:performance]` 日志记录源码扫描、结构解析、数据库写入、检索投影和 Agent 分析耗时，以及文件、符号、依赖数量和 INSERT 次数。历史性能评测及数据位于[完整归档分支](../../docs/archive.md)；发布回归使用 `npm test`。
+SeekDB 按行数和数据大小分批写入，项目 Summary 只替换自身的模块检索文档。宿主控制台中的 `[forexplore:performance]` 日志记录源码扫描、结构解析、数据库写入、检索投影和 Agent 分析耗时，以及文件、符号、依赖数量和 INSERT 次数。历史性能评测及数据位于[完整归档分支](https://github.com/chiparon/weichai/blob/main/docs/archive.md)；发布回归使用 `npm test`。
 
 扩展宿主启动前配置 SeekDB：
 
