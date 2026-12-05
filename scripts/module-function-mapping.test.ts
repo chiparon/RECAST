@@ -8,6 +8,18 @@ const target = (coreApis: string[], sourceFiles = ["src/OrderService.cs", "src/P
 });
 
 describe("module function mapping", () => {
+  it("discovers Python public construction and operator expressions while retaining ordinary methods", () => {
+    const found = discoverExecutableFunctions({ "venue/queue.py": [
+      "class Queue:", "    def __init__(self, items):", "        self.items = items",
+      "    def __iter__(self):", "        return iter(self.items)",
+      "    def __len__(self):", "        return len(self.items)",
+      "    def front(self):", "        return self.items[0]",
+      "    def _internal(self):", "        return False",
+      "class _Private:", "    def __iter__(self):", "        return iter(())", "",
+    ].join("\n") });
+    expect(found.map(item => item.signature)).toEqual(["Queue.__init__", "Queue.__iter__", "Queue.__len__", "Queue.front"]);
+    expect(found.every(item => item.startLine)).toBe(true);
+  });
   it('discovers native public callables and gives overloads distinct identities', () => {
     const functions = discoverExecutableFunctions({
       'price.hxx': 'class Price { int hidden() {return 0;} public: int run(int x) {return x;} double run(double x) {return x;} protected: int helper() {return 1;} };',

@@ -21,6 +21,29 @@ export type TestRetention = {
   onUpdate?(root: string, suite: RetainedTestSuite, evidence?: VerificationTestEvidence): Promise<void>;
 };
 
+/** Test sources prepared in a separate workspace. Observations stay with that workspace. */
+export type PreparedTestSources = {
+  framework: RetainedTestSuite['framework'];
+  /** Passed identities from a completed authoring run, used only to check that current replay collected them. */
+  passedCaseIds?: string[];
+  files: Array<{ path: string; content: string; contractDraft?: boolean }>;
+};
+
+/** Proposals authored from public contracts before the implementation is available.
+ * Filenames are basenames; only the verifier Host chooses the actual test root. */
+export interface ContractTestDraft {
+  /** Verbatim public evidence for each inline REQ citation in a frozen repository suite. */
+  assertionEvidence?: Array<{ file: string; line: number; quotes: Array<{ id: number; text: string }> }>;
+  /** The author's pre-execution hypotheses and the public guarantees selected for this suite. */
+  behaviorPlan?: Array<{ id: number; current: string; expected: string; preserve?: string }>;
+  /** Written by the Host after checking concrete inputs against public bindings. Older checkpoints omit it. */
+  bindingVersion?: 1;
+  framework?: RetainedTestSuite['framework'];
+  files: Array<{ name: string; content: string; scenarioIndex?: number; scenarioIndices?: number[] }>;
+  scenarios: Array<{ input: string; expected: string; requirementQuote: string; role?: 'expected' | 'preservation'; cardId?: number; testName?: string }>;
+  clarifications?: Array<{ question: string; requirementQuotes: string[] }>;
+}
+
 export type VerificationFunction = {
   /** Project-relative file path containing the function. */
   path: string;
@@ -104,6 +127,19 @@ export type VerificationIssueKind =
 export type VerificationIssue = {
   kind: VerificationIssueKind;
   description: string;
+  /** Host-checked public basis and current failing case for a requirement defect. */
+  reproduction?: RequirementReproduction;
+  /** Owning production source for a reproduced failure, when identified. */
+  sourcePath?: string;
+};
+
+export type RequirementReproduction = {
+  testId: string;
+  input: string;
+  expected: string;
+  requirementQuote: string;
+  /** Optional public documentation file when the quote is not in the user requirement. */
+  requirementFile?: string;
 };
 
 export type VerificationReason =
@@ -186,6 +222,9 @@ export type VerificationTestCorrection = {
 
 /** Minimal failure history retained for retries and changed-assertion checks. */
 export type VerificationTestEvidence = {
+  /** Namespaced test sources originally drafted from public contracts. */
+  contractTestPaths?: string[];
+  acceptedExpectations?: Array<{ targets: string[]; reproduction: RequirementReproduction }>;
   runs: Array<{
     id: string;
     status: "success" | "failure";

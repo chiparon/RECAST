@@ -62,7 +62,27 @@ export type WorkspaceTranslationMode = "analyzer-translator" | "direct-translato
 
 /** The ordinary module workflow and the additive project integration pass use
  * the same Analyzer/Translator runtime but different task instructions. */
-export type WorkspaceTranslationTaskKind = "module" | "project-integration";
+export type WorkspaceTranslationTaskKind = "module" | "repository-implementation" | "project-integration";
+
+/** Identity of a selected history module, without its source tree or snapshot location. */
+export interface WorkspaceRepositoryGuideSource {
+  repositoryId: string;
+  analysisRevision: string;
+  moduleId: string;
+  projectId?: string;
+  name?: string;
+  manifestHash?: string;
+}
+
+export interface WorkspaceRepositoryGuide {
+  moduleId: string;
+  moduleName: string;
+  /** Project-relative production files owned by this original module. */
+  sourceFiles: string[];
+  status: "available" | "no-reference" | "failed";
+  markdown: string;
+  sources?: WorkspaceRepositoryGuideSource[];
+}
 
 export interface WorkspaceTranslationRequest {
   spec: string;
@@ -85,6 +105,8 @@ export interface WorkspaceTranslationRequest {
   translationMode?: WorkspaceTranslationMode;
   /** Optional host-owned task kind; omitted requests remain module tasks. */
   taskKind?: WorkspaceTranslationTaskKind;
+  /** Ordered Analyzer handoff for the original modules of a repository implementation. */
+  repositoryGuides?: WorkspaceRepositoryGuide[];
   /** Optional bounded protocol view. It is task metadata, never target source. */
   moduleProtocol?: import('./global-protocol.js').ModuleProtocol;
   /** Full protocol is supplied only to the project integration task. */
@@ -107,6 +129,8 @@ export interface WorkspaceTranslationPlan {
   summary: string;
   mappings: Array<{ source: string; targetPath: string; targetSymbol: string }>;
   dependencies: Array<{ name: string; strategy: "reuse" | "replace" | "adapt" | "translate"; detail: string }>;
+  /** Public call chains to exercise against providers owned by this project. */
+  providerChecks?: Array<{ providerPath: string; entryPoint: string; scenario: string }>;
   steps: Array<{ id: string; description: string; files: string[]; dependsOn: string[] }>;
   protocolRulesUsed?: string[];
   boundaryAssumptions?: string[];
@@ -124,7 +148,8 @@ export interface WorkspaceVerificationFeedback {
   attempt: number;
   status: "failure";
   reason?: string;
-  issue?: { kind: "translation" | "test" | "environment" | "unknown"; description: string };
+  issue?: { kind: "translation" | "test" | "environment" | "unknown"; description: string; sourcePath?: string };
+  failingTests?: Array<{ id: string; message: string; versions: Array<{ path: string; sha256: string }> }>;
   functions?: Array<{
     source?: { path: string; name: string; signature?: string };
     target: { path: string; name: string; signature?: string };
@@ -142,6 +167,8 @@ export interface WorkspaceCompileCommand {
   executable: string;
   args: string[];
   cwd?: string;
+  /** Opt in for Windows tools that support an extended-length working directory. */
+  windowsLongPaths?: boolean;
   timeoutMs?: number;
 }
 
@@ -178,6 +205,8 @@ export interface WorkspaceTranslationRun {
   createdAt: string;
   updatedAt: string;
   plan?: WorkspaceTranslationPlan;
+  /** A project scheduler stopped this attempt before its first Translator invocation. */
+  deferredForProviders?: boolean;
   completedSteps: string[];
   changes: WorkspaceTranslationChange[];
   compilations: WorkspaceCompilation[];
@@ -188,8 +217,12 @@ export interface WorkspaceTranslationRun {
   error?: string;
   /** A passing fixed test suite is evidence, not a proof of all behaviors. */
   acceptance: "compilation-only" | "behavior-verified";
+  /** Replay record and checks whose result the integration host could not establish. */
+  deferredIntegrationReview?: { record: string; checks: string[] };
   /** Latest host verifier failure awaiting repair by this same Translator. */
   latestVerificationFeedback?: WorkspaceVerificationFeedback;
+  /** Host-assigned production repair in a separate staged Translator run. */
+  verificationRepairOf?: { taskId: string; ownerModuleId: string; originalTranslationId?: string };
   verificationRepairs?: Array<{
     at: string;
     attempt: number;
@@ -223,17 +256,22 @@ export interface WorkspaceTranslationRun {
       model?: string;
       startedAt: string;
       durationMs: number;
+      sessionId?: string;
       exitCode?: number | null;
       inputChars?: number;
       outputChars?: number;
       usage?: { inputTokens?: number; outputTokens?: number; cacheReadTokens?: number };
+      /** Files made available to the stage; this is not a receipt for successful reads. */
       readFiles?: string[];
       /** Bounded command metadata from Codex JSONL; command output is omitted. */
       commands?: Array<{ command: string; exitCode?: number | null }>;
+      projectTools?: { entry: 'app-server'; reasoningEffort: 'high'; calls: number; historyRoots: string[]; guideRead: boolean };
       /** Fixed patch entry results. Patch source and environment are never recorded. */
       patchTool?: { attempts: number; failures: number; durationMs: number; errors: string[] };
       /** Host-checked Analyzer excerpts handed to this stage; stale sources require fresh reads. */
       analysisEvidence?: { entries: number; stalePaths: string[]; excerptChars: number };
+      /** Digest of the exact staged guide packet and number of guides per result. */
+      repositoryGuides?: { sha256: string; available: number; noReference: number; failed: number };
       /** Output-limit continuations share the original task deadline and staging copy. */
       outputLimitRecovery?: { attempt: number; maxRetries: number; status: 'retrying' | 'recovered' | 'exhausted' | 'configuration' };
       /** Bounded Analyzer final output retained for invalid-plan diagnosis. */

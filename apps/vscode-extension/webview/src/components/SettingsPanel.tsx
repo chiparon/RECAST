@@ -12,6 +12,7 @@ import type {
 interface SettingsPanelProps extends PanelSettingsPresentation {
   modelKeyStatus?: { configured: boolean; message?: string };
   onBrowseReferenceFolders?(): Promise<string[]>;
+  onConfigureVerifierEnvironment?(): void;
   repositoryStatuses: RepositoryStatus[];
   codeIntelligence?: CodeIntelligencePresentation | null;
   saving: boolean;
@@ -26,6 +27,7 @@ interface SettingsPanelProps extends PanelSettingsPresentation {
 export function SettingsPanel({
   llm = DEFAULT_LLM_SETTINGS,
   onBrowseReferenceFolders,
+  onConfigureVerifierEnvironment,
   modelKeyStatus,
   topK,
   repositoryPaths,
@@ -175,6 +177,12 @@ export function SettingsPanel({
         />
         <div className="settings-range-scale"><span>1</span><span>10</span></div>
         <p className="muted-copy">每次检索展示 {draftTopK} 个候选方案。</p>
+      </section>
+
+      <section className="card settings-section" aria-label="验证环境">
+        <div className="card-heading"><span>验证环境 · Python</span></div>
+        <p className="settings-intro">默认自动寻找解释器。项目需要特定环境时，可以手动选择，也可以检查它是否具备运行测试所需的依赖。</p>
+        <button type="button" onClick={onConfigureVerifierEnvironment}>选择或检查 Python 环境</button>
       </section>
 
       <section className="card settings-section" aria-label="代码智能索引状态">

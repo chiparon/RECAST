@@ -78,7 +78,8 @@ export function ProjectPipelineWorkbench({ bus, run, scope, projectName, history
   const stopped = run && ['failed', 'cancelled', 'interrupted'].includes(run.status);
   const resumable = stopped && Boolean(run.outputRoot && run.baselineCommit && run.modules.length);
   const canRetry = (id: string) => resumable && (run?.modules.some(module => module.id === id && ['failed', 'running'].includes(module.status))
-    || run?.validation?.modules?.some(module => module.id === id && module.verification.disposition === 'production-defect') || run?.validation?.retainedTestFailures?.includes(id));
+    || (run?.defectRepairs ? run.defectRepairs.some(task => (task.ownerId === id || task.reporterId === id) && !['applied', 'already-fixed'].includes(task.status))
+      : run?.validation?.modules?.some(module => module.id === id && module.verification.disposition === 'production-defect') || run?.validation?.retainedTestFailures?.includes(id)));
   const doneModules = run?.modules.filter(module => module.status === 'completed').length ?? 0;
   const currentModule = run?.modules.find(module => module.id === run.currentModuleId);
   const status = starting ? '正在启动' : !run ? error ? '启动失败' : '等待宿主确认' : run.status === 'completed' ? '执行完成'
@@ -190,18 +191,45 @@ export function ProjectPipelineWorkbench({ bus, run, scope, projectName, history
 }
 function moduleTestFiles(run: ProjectPipelineRun, id: string): ReactNode {
   const module = run.modules.find(module => module.id === id);
+  if (module?.verificationBatches) {
+    const paths = module.verificationBatches.flatMap(batch => (batch.retainedTests ?? batch.moduleVerification?.testSuite)?.testPaths ?? []);
+    return paths.length ? <details><summary>{paths.length} 个测试入口</summary>{paths.map(path => <p key={path}><code>{path}</code></p>)}</details> : '尚无保留测试';
+  }
   const suite = run.validation?.modules?.find(module => module.id === id)?.verification.testSuite ?? module?.retainedTests ?? module?.moduleVerification?.testSuite;
   return suite ? <details><summary>{suite.testPaths.length ? `${suite.testPaths.length} 个测试入口` : '测试文件与配置'}</summary>{suite.files.map(file => <p key={file.path}><code>{file.path}</code></p>)}</details> : '—';
 }
 function moduleVerificationLabel(run: ProjectPipelineRun, id: string): ReactNode {
+  const batches = run.modules.find(item => item.id === id)?.verificationBatches;
+  if (batches?.length) {
+    const replayed = new Map(run.validation?.frozenSuites?.map(({ id, replay }) => [id, replay]));
+    const verified = batches.filter(batch => replayed.get(batch.id)?.success).length;
+    const checked = batches.filter(batch => batch.moduleVerification).length;
+    return <details><summary>{replayed.size ? `最终重放通过 ${verified}/${batches.length} 批` : `已检查 ${checked}/${batches.length} 批`}</summary>
+      {batches.map(batch => {
+        const replay = replayed.get(batch.id), report = batch.moduleVerification;
+        const status = replay ? replay.success ? '重放通过' : '重放失败' : report?.supersededByRepairId ? '已返修，待重放' :
+          report ? { verified: '验证通过', 'not-applicable': '无可执行函数', 'production-defect': '发现缺陷', 'test-environment': '环境不可用', 'agent-uncertain': '未验证' }[report.disposition] : '待验证';
+        return <p key={batch.id}>{batch.name} · {batch.contractTestDraft?.scenarios.map(s => s.requirementQuote).join(' / ') || batch.target.path} · {status}</p>;
+      })}</details>;
+  }
   const final = run.validation?.modules?.find(item => item.id === id)?.verification;
   const generated = run.modules.find(item => item.id === id)?.moduleVerification;
   const evidence = final ?? generated;
+  if (evidence?.supersededByRepairId) return '已合入返修，等待最终验收';
+  if (evidence?.deferredToModuleId) return `待依赖模块复验（${evidence.deferredToModuleId}）`;
   if (!evidence) return run.modules.find(item => item.id === id)?.translation?.compilations.at(-1)?.success ? '编译通过' : '尚无通过记录';
   const coverageUnavailable = evidence.result?.reason === 'coverage-unavailable' || evidence.result?.functions.some(item => item.reason === 'coverage-unavailable');
   const label = coverageUnavailable ? '覆盖率无法确认' : { verified: '行为验证通过', 'not-applicable': '声明模块，无可执行函数', 'production-defect': '存在生产代码缺陷', 'test-environment': '验证环境不可用', 'agent-uncertain': '行为结论未确定' }[evidence.disposition];
   const text = final ? label : label + '（生成阶段）';
-  const issues = evidence.result?.functions.filter(item => item.coverageIssue).map(item => `${item.target.signature ?? item.target.name}：${item.coverageIssue}`) ?? [];
-  if (!issues.length && evidence.result?.issue?.description) issues.push(evidence.result.issue.description);
-  return issues.length ? <details className="project-verification-details"><summary>{text}</summary>{issues.map((issue, index) => <p key={index}>{issue}</p>)}</details> : text;
+  const observations = (evidence.result?.functions ?? []).map(item =>
+    `${item.target.path} · ${item.target.signature ?? item.target.name}：${item.coverageIssue ?? (item.status === 'passed' ? '已通过' : '未验证')}`);
+  for (const item of evidence.publicEntries ?? []) {
+    const kind = item.kind === 'command' ? '命令注册' : '公开导入';
+    observations.push(`${kind} ${item.name}：${item.detail ?? (item.status === 'passed' ? '通过' : '未验证')}`);
+  }
+  for (const path of evidence.uncheckedFiles ?? []) observations.push(`未验证文件：${path}`);
+  if (evidence.result?.issue?.description) observations.push(evidence.result.issue.description);
+  const summary = evidence.disposition === 'verified' && !evidence.result?.functions.length && evidence.publicEntries?.length
+    ? '公开入口检查通过' : text;
+  return observations.length ? <details className="project-verification-details"><summary>{summary}</summary>{observations.map((item, index) => <p key={index}>{item}</p>)}</details> : text;
 }

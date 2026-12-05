@@ -3,14 +3,19 @@ import { createHash } from 'node:crypto';
 import { copyFile, lstat, mkdir, readFile, readdir, realpath, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import type { ProjectPipelineCheckpoint, ProjectPipelineRun } from './project-pipeline-types';
+import { setTimeout as delay } from 'node:timers/promises';
+import type { WorkspaceTranslationChange } from '@forexplore/contracts';
+import type { ProjectDefectRepair, ProjectPipelineCheckpoint, ProjectPipelineRun, ProjectRepairProposal } from './project-pipeline-types';
+import { repairFileHash, repairWritableFiles } from './project-defect-repair';
 import { projectPipelineMarkdown } from './project-pipeline';
-import { isNewProjectIntegrationSource } from '@forexplore/adaptation-service/project-pipeline';
-import { readRetainedTestSuite, retainedTestFiles, recoverRetainedTestDelivery, RETAINED_TEST_README, RETAINED_TEST_RUNNER } from '@forexplore/translation-verifier-service/test-artifacts';
+import { TranslationWorkspaceFiles } from '@forexplore/adaptation-service/workspace-translation-files';
+import { isNewProjectIntegrationSource } from '@forexplore/adaptation-service/project-integration-context';
+import { readRetainedTestSuite, retainedTestFiles, recoverRetainedTestDelivery, RETAINED_TEST_README, isRetainedTestRunner } from '@forexplore/translation-verifier-service/test-artifacts';
 import type { RetainedTestSuite } from '@forexplore/translation-verifier-service/types';
+import { verificationSubjects } from './project-repository-workflow';
 
 const execute = promisify(execFile);
-const ignored = new Set(['.git', '.forexpore', '.agent-tmp', '.translation-verifier-tests', '.translation-verifier-coverage', '.recast-tests-delivery', '.recast-build', '.forexplore', '.vs', '.idea', '.gradle', '.pytest_cache', 'node_modules', 'bin', 'obj', 'dist', 'build', 'out', 'target', 'coverage', '__pycache__']);
+const ignored = new Set(['.git', '.venv', '.forexpore', '.agent-tmp', '.translation-verifier-tests', '.translation-verifier-coverage', '.recast-tests-delivery', '.recast-build', '.forexplore', '.vs', '.idea', '.gradle', '.pytest_cache', 'node_modules', 'bin', 'obj', 'dist', 'build', 'out', 'target', 'coverage', '__pycache__']);
 const safeId = /^[a-f0-9-]{36}$/;
 async function git(root: string, args: string[]): Promise<string> {
   return (await execute('git', ['-C', root, ...args], { windowsHide: true, maxBuffer: 16 * 1024 * 1024 })).stdout;
@@ -58,10 +63,10 @@ export class ProjectPipelineFiles {
   }
   async testSuites(run: ProjectPipelineRun): Promise<RetainedTestSuite[]> {
     const root = this.output(run), suites: RetainedTestSuite[] = [];
-    for (const module of run.modules.filter(module => !module.taskKind)) {
+    for (const module of verificationSubjects(run)) {
       const suite = await readRetainedTestSuite(root, module.id); if (suite) suites.push(suite);
     }
-    if (suites.length && (await readFile(path.join(root, '.recast-tests/run.cjs'), 'utf8') !== RETAINED_TEST_RUNNER ||
+    if (suites.length && (!isRetainedTestRunner(await readFile(path.join(root, '.recast-tests/run.cjs'), 'utf8')) ||
         await readFile(path.join(root, '.recast-tests/README.md'), 'utf8') !== RETAINED_TEST_README)) throw new Error('测试交付入口发生未授权修改。');
     return suites;
   }
@@ -93,7 +98,7 @@ export class ProjectPipelineFiles {
     for (let directory = path.resolve(root); directory !== path.dirname(directory); directory = path.dirname(directory)) {
       if ((await lstat(directory)).isSymbolicLink()) throw new Error('输出项目路径已改变，无法继续原任务。');
     }
-    for (const module of run.modules.filter(module => !module.taskKind)) await recoverRetainedTestDelivery(root, module.id);
+    for (const module of verificationSubjects(run)) await recoverRetainedTestDelivery(root, module.id);
     if (!run.baselineCommit || (await git(root, ['rev-parse', `${run.baselineCommit}^{commit}`])).trim() !== run.baselineCommit) throw new Error('原任务的骨架基线不存在，无法继续。');
     if (!run.checkpoint) { await this.assertWriteScope(run); return; } // Older runs still require fresh final validation.
     const current = await this.checkpoint(run);
@@ -112,11 +117,70 @@ export class ProjectPipelineFiles {
       interrupted.changedFiles = [...new Set([...(interrupted.changedFiles ?? []), ...added])];
     }
     await this.assertWriteScope(run);
+    const prepared = run.defectRepairs?.find(task => task.status === 'prepared');
+    if (prepared) {
+      await this.checkPreparedRepair(run, prepared, current);
+      return;
+    }
     if (current.sourceHash === run.checkpoint.sourceHash) return;
     const permitted = new Set([...(interrupted?.authorizedFiles ?? []), ...(await this.testSuites(run)).flatMap(retainedTestFiles)]);
     const paths = new Set([...Object.keys(run.checkpoint.files), ...Object.keys(current.files)]);
     const unexpected = [...paths].filter(file => current.files[file] !== run.checkpoint!.files[file] && !permitted.has(file));
     if (unexpected.length) throw new Error(`输出工程在断点后发生了未记录的修改，无法直接继续：${unexpected.slice(0, 8).join('、') || '快照不一致'}`);
+  }
+
+  async stageRepair(run: ProjectPipelineRun, task: ProjectDefectRepair, changes: WorkspaceTranslationChange[]): Promise<ProjectRepairProposal> {
+    await this.assertWriteScope(run);
+    const current = await this.checkpoint(run);
+    if (current.sourceHash !== run.checkpoint?.sourceHash) throw new Error('生产代码或测试在返修期间发生变化，候选补丁未合入。');
+    const writable = new Set(repairWritableFiles(run, task.ownerId));
+    if (!changes.length || new Set(changes.map(change => change.path)).size !== changes.length ||
+        changes.some(change => !writable.has(change.path) || change.before === null || repairFileHash(change.before) !== current.files[change.path])) {
+      throw new Error('候选补丁与原始文件归属或快照不一致。');
+    }
+    new TranslationWorkspaceFiles(this.output(run)).save(task.id, changes);
+    return { sourceHash: current.sourceHash, files: changes.map(change => ({
+      path: change.path, before: repairFileHash(change.before!), after: repairFileHash(change.after),
+    })) };
+  }
+
+  async applyRepair(run: ProjectPipelineRun, task: ProjectDefectRepair): Promise<ProjectPipelineCheckpoint> {
+    const { files, changes } = await this.checkPreparedRepair(run, task, await this.checkpoint(run));
+    // A crash can leave a prefix of the approved writes applied. Replay is idempotent.
+    for (const change of changes) {
+      if (files.read(change.path) === change.after) continue;
+      files.write(change.path, change.before, change.after);
+    }
+    const current = await this.checkpoint(run);
+    const expected = { ...run.checkpoint!.files, ...Object.fromEntries(task.proposal!.files.map(edit => [edit.path, edit.after])) };
+    for (const file of new Set([...Object.keys(expected), ...Object.keys(current.files)])) {
+      if (current.files[file] !== expected[file]) throw new Error('返修写回后的文件与已验证版本不一致：' + file);
+    }
+    return current;
+  }
+
+  private async checkPreparedRepair(run: ProjectPipelineRun, task: ProjectDefectRepair, current: ProjectPipelineCheckpoint) {
+    const proposal = task.proposal;
+    const pinned = run.checkpoint;
+    if (!proposal || !pinned || proposal.sourceHash !== pinned.sourceHash || !proposal.files.length) throw new Error('返修写入断点缺少已验证的候选补丁。');
+    const approved = new Map(proposal.files.map(file => [file.path, file]));
+    const writable = new Set(repairWritableFiles(run, task.ownerId));
+    for (const file of new Set([...Object.keys(pinned.files), ...Object.keys(current.files)])) {
+      const before = pinned.files[file], after = current.files[file], edit = approved.get(file);
+      if (edit ? !writable.has(file) || edit.before !== before || after !== before && after !== edit.after : before !== after) {
+        throw new Error('输出文件与返修断点不一致：' + file);
+      }
+    }
+    const files = new TranslationWorkspaceFiles(this.output(run));
+    const changes = files.load(task.id) as WorkspaceTranslationChange[] | null;
+    if (!Array.isArray(changes) || changes.length !== approved.size || new Set(changes.map(change => change.path)).size !== approved.size ||
+        changes.some(change => {
+          const edit = approved.get(change.path);
+          return !edit || !writable.has(change.path) || pinned.files[change.path] !== edit.before ||
+            typeof change.before !== 'string' || typeof change.after !== 'string' ||
+            repairFileHash(change.before) !== edit.before || repairFileHash(change.after) !== edit.after;
+        })) throw new Error('已验证的返修补丁内容与断点不一致。');
+    return { files, changes };
   }
   async assertWriteScope(run: ProjectPipelineRun): Promise<void> {
     const root = this.output(run), allowed = new Set(run.modules.flatMap(module => module.authorizedFiles ?? module.target.module?.sourceFiles ?? []));
@@ -153,7 +217,16 @@ export class ProjectPipelineFiles {
     const directory = this.directory(run.id); await mkdir(directory, { recursive: true });
     for (const [name, content] of [['run.json', JSON.stringify(run, null, 2)], ['acceptance-report.md', projectPipelineMarkdown(run)]] as const) {
       const destination = path.join(directory, name), temporary = `${destination}.tmp`;
-      await writeFile(temporary, content, 'utf8'); await rename(temporary, destination);
+      await writeFile(temporary, content, 'utf8');
+      for (let attempt = 0; ; attempt++) {
+        try { await rename(temporary, destination); break; }
+        catch (error) {
+          const code = (error as NodeJS.ErrnoException).code ?? '';
+          if (process.platform !== 'win32' || attempt === 6 || !['EPERM', 'EACCES', 'EBUSY'].includes(code)) throw error;
+          // A reader or antivirus scan can temporarily hold the old report open.
+          await delay(25 * 2 ** attempt);
+        }
+      }
     }
   }
   async read(id: string): Promise<ProjectPipelineRun> {

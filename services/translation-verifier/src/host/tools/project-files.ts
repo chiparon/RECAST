@@ -4,6 +4,20 @@ import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
 export const MAX_TEXT_FILE_CHARS = 256_000;
 
+/** Generated tests exercise product APIs. Instrumentation is owned by the runner. */
+export function assertIndependentTestSource(path: string, content: string): void {
+  if (!path.endsWith(".py")) return;
+  // Ignore comments; ordinary asserts on coverage behavior or words in docstrings
+  // do not change live coverage. Match executable calls/imports used to alter it.
+  const source = content.replace(/(?:[rRuUbBfF]{0,2})(?:"""[\s\S]*?"""|'''[\s\S]*?'''|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')|#[^\n]*/g, " ");
+  if (/\b(?:from|import)\s+coverage\.(?:numbits|collector|ctracer|tracer)\b/.test(source) ||
+      /\b(?:coverage\.)?Coverage\.current\s*\(/.test(source) && /\.(?:set_option|stop|erase|add_lines|add_arcs)\s*\(/.test(source) ||
+      /\bsys\.gettrace\s*\(/.test(source) && /\.data\s*\[/.test(source) ||
+      /\bsys\.settrace\s*\(\s*None\s*\)/.test(source)) {
+    throw new Error("Verifier tests cannot use the live coverage collector. Exercise the public operation and leave execution measurement to the Host.");
+  }
+}
+
 export function relativePath(value: unknown, label = "path"): string {
   if (
     typeof value !== "string" ||

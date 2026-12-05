@@ -2,6 +2,7 @@ import { ChatOpenAI } from "@langchain/openai";
 import { HumanMessage, type BaseMessage } from "@langchain/core/messages";
 import type { CallbackManagerForLLMRun } from "@langchain/core/callbacks/manager";
 import type { ChatResult } from "@langchain/core/outputs";
+import { VerifierOutputLimitError } from "./output-limit-error.js";
 
 /** Credential is a caller-owned value or a late resolver; it never becomes prompt text. */
 export type TranslationVerifierApiKey = string | (() => string);
@@ -31,7 +32,8 @@ export type TranslationVerifierChatModelOptions = {
   apiKey: TranslationVerifierApiKey;
   apiBase?: string;
   model?: string;
-  maxOutputTokens?: number;
+  /** null delegates output length to the provider; omitted uses the verifier default. */
+  maxOutputTokens?: number | null;
   temperature?: number;
   request?: typeof globalThis.fetch;
   /** Total transport attempts for one model call; the transport owns the only retry loop. */
@@ -66,7 +68,7 @@ export function createTranslationVerifierChatModel(
   const model = new OutputRecoveringChatOpenAI({
     apiKey: typeof apiKey === "function" ? async () => apiKey() : apiKey,
     model: options.model ?? DEFAULT_MODEL,
-    maxTokens: options.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
+    ...(options.maxOutputTokens === null ? {} : { maxTokens: options.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS }),
     ...(options.temperature === undefined ? {} : { temperature: options.temperature }),
     // ChatOpenAI defaults its outer AsyncCaller to six retries; disable it.
     maxRetries: 0,
@@ -110,7 +112,7 @@ class OutputRecoveringChatOpenAI extends ChatOpenAI {
       if (!result.generations.some(item => (item.generationInfo as Record<string, unknown> | undefined)?.finish_reason === "length" ||
           (item.message.response_metadata as Record<string, unknown> | undefined)?.finish_reason === "length")) return result;
       if (retry >= this.outputLimitRetries) {
-        throw new Error(`Verifier model output limit: ${this.outputLimitRetries} small-step retries were truncated; no incomplete tool calls executed. Retry the failed module.`);
+        throw new VerifierOutputLimitError(this.outputLimitRetries);
       }
       try { this.onOutputLimitRetry?.(retry + 1, this.outputLimitRetries); }
       catch { /* Logging cannot interrupt recovery. */ }

@@ -1,9 +1,10 @@
 import { MAVEN_COVERAGE_GOALS } from "./test-runner.js";
-import { access, mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { access, mkdtemp, mkdir, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { resolveTestEnvironment } from "./test-environment.js";
+import { previewContractTestEnvironment, resolveTestEnvironment } from "./test-environment.js";
+import { retainedTestDirectory, retainedTestRoot } from "../test-artifacts.js";
 
 const roots: string[] = [];
 
@@ -20,6 +21,37 @@ async function project(): Promise<string> {
 }
 
 describe("resolveTestEnvironment", () => {
+  it.each([
+    { language: "TypeScript", framework: "jest", config: "package.json", content: JSON.stringify({ devDependencies: { jest: "*" }, jest: { roots: ["<rootDir>/checks/unit"] } }) },
+    { language: "Python", framework: "pytest", config: "pytest.ini", content: "[pytest]\ntestpaths = checks/unit" },
+    { language: "Java", framework: "gradle", config: "build.gradle", content: "sourceSets { test { java.srcDirs('checks/unit') } }" },
+    { language: "Java", framework: "maven", config: "pom.xml", content: "<project><testSourceDirectory>checks/unit</testSourceDirectory></project>" },
+    { language: "C#", framework: "dotnet", config: "checks/unit/sample.csproj", content: "<Project><IsTestProject>true</IsTestProject></Project>" },
+  ])("previews the actual $framework module namespace without writing in the skeleton", async ({ language, framework, config, content }) => {
+    const root = await project(), directory = retainedTestDirectory("calendar");
+    await mkdir(join(root, "checks/unit"), { recursive: true });
+    await writeFile(join(root, config), content);
+    const before = (await readdir(root, { recursive: true })).sort();
+    const preview = await previewContractTestEnvironment(root, language, "calendar");
+    expect(preview).toEqual({ framework, testRoot: retainedTestRoot(directory, "checks/unit/translation-verifier") });
+    expect((await readdir(root, { recursive: true })).sort()).toEqual(before);
+    const actual = await resolveTestEnvironment({ targetLanguage: language, targetProjectPath: root }, directory);
+    expect(preview.testRoot).toBe(retainedTestRoot(directory, actual.testRoots[0]!));
+  });
+
+  it("identifies a bindable Maven runner before its harness exists and declines ambiguous projects", async () => {
+    const root = await project();
+    await writeFile(join(root, "pom.xml"), "<project/>");
+    expect(await previewContractTestEnvironment(root, "Java", "rates")).toEqual({ framework: "maven" });
+    await writeFile(join(root, "build.gradle"), "");
+    expect(await previewContractTestEnvironment(root, "Java", "rates")).toEqual({});
+    await writeFile(join(root, "package.json"), JSON.stringify({ devDependencies: { vitest: "*", jest: "*" } }));
+    expect(await previewContractTestEnvironment(root, "TypeScript", "rates")).toEqual({});
+    await writeFile(join(root, "package.json"), JSON.stringify({ devDependencies: { vitest: "*" } }));
+    expect(await previewContractTestEnvironment(root, "TypeScript", "rates")).toEqual({ framework: "vitest",
+      testRoot: retainedTestRoot(retainedTestDirectory("rates"), "tests/translation-verifier") });
+    expect((await readdir(root)).sort()).toEqual(["build.gradle", "package.json", "pom.xml"]);
+  });
   it("authorizes only the first Maven test source directory's dedicated child", async () => {
     const root = await project();
     await mkdir(join(root, "custom-tests/java"), { recursive: true });

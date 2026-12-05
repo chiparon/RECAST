@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createTranslationVerifierChatModel } from "./chat-model.js";
+import { VerifierOutputLimitError } from "./output-limit-error.js";
 
 const completion = {
   id: "completion-1",
@@ -39,6 +40,22 @@ afterEach(() => {
 });
 
 describe("createTranslationVerifierChatModel", () => {
+  it("omits both token budget fields when delegating output length to the provider", async () => {
+    const { calls, request } = recordingFetch([okResponse()]);
+    await createTranslationVerifierChatModel({ apiKey: "test", request, maxOutputTokens: null }).invoke("plan");
+    expect(calls[0]!.body).not.toHaveProperty("max_tokens");
+    expect(calls[0]!.body).not.toHaveProperty("max_completion_tokens");
+  });
+  it("reports a typed truncation when callers handle their own recovery", async () => {
+    const truncated = structuredClone(completion);
+    truncated.choices[0]!.finish_reason = "length";
+    const { calls, request } = recordingFetch([new Response(JSON.stringify(truncated), {
+      headers: { "Content-Type": "application/json" },
+    })]);
+    const model = createTranslationVerifierChatModel({ apiKey: "test", request, maxOutputLimitRetries: 0 });
+    await expect(model.invoke("return JSON")).rejects.toBeInstanceOf(VerifierOutputLimitError);
+    expect(calls).toHaveLength(1);
+  });
   it("discards truncated tool calls through bindTools and retries the last valid transcript", async () => {
     const truncated = structuredClone(completion) as any;
     truncated.choices[0] = { index: 0, finish_reason: "length", message: { role: "assistant", content: "", tool_calls: [
