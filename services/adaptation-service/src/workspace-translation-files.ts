@@ -6,6 +6,7 @@ import {
 import { dirname, join, resolve } from "node:path";
 
 export const maxWorkspaceFileChars = 256_000;
+const journalRetryWait = new Int32Array(new SharedArrayBuffer(4));
 
 export function validateWorkspacePath(path: unknown): asserts path is string {
   if (typeof path !== "string" || !path || path.length > 1024 ||
@@ -90,11 +91,21 @@ export class TranslationWorkspaceFiles {
   }
 
   save(id: string, value: unknown): void {
-    this.recordPath(id);
+    const record = this.recordPath(id);
     const temporary = this.checkedPath(`.forexplore/workspace-translations/${id}.${randomUUID()}.tmp`, true);
     try {
       writeFileSync(temporary, JSON.stringify(value, null, 2), { encoding: "utf8", flag: "wx", mode: 0o600 });
-      renameSync(temporary, this.recordPath(id));
+      for (let attempt = 0;; attempt++) {
+        try {
+          renameSync(temporary, record);
+          break;
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code ?? "";
+          if (process.platform !== "win32" || attempt === 6 || !["EPERM", "EACCES", "EBUSY"].includes(code)) throw error;
+          // A reader or the antivirus scanner can briefly hold the previous journal open.
+          Atomics.wait(journalRetryWait, 0, 0, 25 * 2 ** attempt);
+        }
+      }
     } finally {
       if (existsSync(temporary)) unlinkSync(temporary);
     }

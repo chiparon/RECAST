@@ -36,6 +36,21 @@ function documentFile(name: string, text: string) {
   return file;
 }
 
+it('shows the original module assignments and their delivered replay results under the single writer', async () => {
+  const { post, container } = await setup();
+  const target: ProjectPipelineRun['modules'][number]['target'] = { id: 'repo', name: 'Repository', kind: 'module', language: 'Python', path: 'cache.py', signature: '' };
+  const check = { command: { executable: 'pytest', args: [] }, success: true, exitCode: 0, startedAt: '', durationMs: 1, output: '', diagnostics: [] };
+  await act(async () => post({ type: 'PROJECT_PIPELINE_STATE', run: { ...run, modules: [{ id: 'repo', name: 'Repository', target, status: 'completed',
+    candidates: [], dependsOn: [], verificationBatches: [{ id: 'cache-case', originalModuleId: 'cache', name: 'Cache', target,
+      contractTestDraft: { scenarios: [{ input: 'put()', expected: 'drop oldest', requirementQuote: 'Evict the oldest entry.' }], files: [] },
+      retainedTests: { schemaVersion: 1, id: 'cache-case', framework: 'pytest', directory: 'tests', testRoots: ['tests'], testPaths: ['tests/test_cache.py'],
+        files: [], status: 'passed', command: 'pytest' } }] }], validation: { compilation: check, protectedFilesUnchanged: true, sourceHash: 's', coverage: null,
+      frozenSuites: [{ id: 'cache-case', replay: { ...check, cases: { passed: ['oldest'], failed: [] } } }] } } }));
+  expect(container.textContent).toContain('最终重放通过 1/1 批');
+  expect(container.textContent).toContain('Evict the oldest entry.');
+  expect(container.textContent).toContain('tests/test_cache.py');
+});
+
 it.each(['interrupted', 'failed', 'cancelled'] as const)('continues a %s task using the original run id and locks duplicate requests', async status => {
   const { post, sent, button } = await setup();
   const module: ProjectPipelineRun['modules'][number] = { id: 'domain', name: 'Domain', status: 'failed', dependsOn: [], candidates: [],
@@ -243,6 +258,29 @@ it('offers the output project and Markdown/JSON report exports without claiming 
   await act(async () => button('打开输出项目').click()); await act(async () => button('导出报告').click());
   expect(sent).toContainEqual({ type: 'PROJECT_PIPELINE_ACTION', action: 'open-output', runId: run.id });
   expect(sent).toContainEqual({ type: 'PROJECT_PIPELINE_ACTION', action: 'export-report', runId: run.id });
+});
+
+it('renders import, CLI registration, behavioral targets and unchecked files separately in the module details', async () => {
+  const { container, post } = await setup();
+  const module: ProjectPipelineRun['modules'][number] = { id: 'seats', name: 'Ticket sales', status: 'completed', dependsOn: [], candidates: [],
+    target: { id: 'seats', name: 'Ticket sales', path: 'seats/__init__.py', language: 'Python', kind: 'module', signature: '' } };
+  const show = async (verification: PipelineModuleVerification) => act(async () => post({ type: 'PROJECT_PIPELINE_STATE',
+    run: { ...run, modules: [{...module, moduleVerification: verification}] } }));
+  const facade = { path: 'seats/__init__.py', name: 'Seats', kind:'export' as const, status:'passed' as const };
+  await show({mode:'requirement', disposition:'verified', attempts:[], publicEntries:[facade]});
+  const cell = () => container.querySelector('.project-modules-table td:last-child')!;
+  expect(cell().querySelector('summary')?.textContent).toBe('公开入口检查通过');
+  expect(cell().textContent).toContain('公开导入 Seats：通过');
+  expect(cell().textContent).not.toContain('行为验证通过');
+  await show({mode:'requirement', disposition:'agent-uncertain', attempts:[], publicEntries:[facade,
+    {path:'seats/cli.py',name:'reserve',kind:'command',status:'unverified',detail:'command entry point must be callable'}],
+    uncheckedFiles:['seats/filters.py'], result:{ status:'success', functions:[{target:{path:'seats/queue.py',name:'__len__',signature:'Seats.__len__'},
+      status:'passed',executed:true,lineCoverage:100,branchCoverage:null}]}});
+  await act(async () => (cell().querySelector('summary') as HTMLElement).click());
+  expect(cell().querySelector('details')?.open).toBe(true);
+  expect(cell().textContent).toContain('命令注册 reserve：command entry point must be callable');
+  expect(cell().textContent).toContain('seats/queue.py · Seats.__len__：已通过');
+  expect(cell().textContent).toContain('未验证文件：seats/filters.py');
 });
 
 it('distinguishes coverage attribution failures from unavailable runners and shows the concrete reason', async () => {

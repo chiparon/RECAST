@@ -179,3 +179,14 @@ export function functionGroupFeedbackMessage(
     feedback,
   );
 }
+
+/** An actual first execution, before the model has made any claim. */
+export function initialFunctionGroupObservation(observation: FunctionGroupTestRun): string {
+  const unverified = observation.functions.filter(item => !item.executed || item.status !== "passed");
+  return [
+    "The Host already ran the entire dedicated test folder on the written implementation. Use this as your initial run. Examine uncovered entries and add tests where needed.",
+    "A collection, compilation or dependency error needs investigation before attributing any failure to production. All proposed assertions remain subject to the public contract.",
+    ...observationFacts(observation), ...observationDiagnostics(observation),
+    "Targets still requiring evidence: " + JSON.stringify(unverified.slice(0, 24).map(item => ({name: item.target.name, path: item.target.path, reason: item.reason}))),
+  ].join("\n");
+}

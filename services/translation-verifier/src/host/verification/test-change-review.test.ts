@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { AIMessage } from "@langchain/core/messages";
 import { ScriptedChatModel } from "../../../test-support/scripted-chat-model.js";
-import { modelTestChangeReviewer, type TestChangeReview } from "./test-history.js";
+import { modelPublicExpectationReviewer, modelTestChangeReviewer, type TestChangeReview } from "./test-history.js";
 
 type Payload = {
   requirement: string;
@@ -26,6 +26,36 @@ function model(script: ConstructorParameters<typeof ScriptedChatModel>[0]) {
   return result;
 }
 const payloads = (m: ScriptedChatModel) => m.observations.map(messages => JSON.parse(String(messages[1]!.content)) as Payload);
+
+it("requires independent public support for the argument representation as well as the tariff; draft text cannot attest to either", async () => {
+  const tariff = "The freight charge is twice the weight in kilograms.";
+  const declaration = "price(weightInKilograms: number)";
+  const proposed = "price accepts a parcel record.";
+  const evidence = { publicPassage: tariff, requirement: tariff, reproduction: { input: "price(3)" },
+    draftFailure: { replayedTestSources: [{ content: `assert price(3) == 6 # ${proposed}` }] } };
+  const options = new AbortController().signal;
+  const claim = { supported: true, quote: declaration, reason: "The public declaration accepts a numeric weight." };
+  const expected = { supported: true, quote: tariff, reason: "Three kilograms cost six." };
+  const response = (input: unknown, expectation: unknown = expected, reproduced = true) => new AIMessage(JSON.stringify({
+    input, expected: expectation, reproduced, note: "The fresh replay returned three units of currency instead of six.",
+  }));
+  const reviewer = model([
+    () => response({ ...claim, quote: proposed }),
+    () => response(claim, undefined, false),
+    () => response(claim, { ...expected, quote: "A minimum fee applies." }),
+    () => response(claim),
+  ]);
+  const review = modelPublicExpectationReviewer(reviewer, options, [declaration]);
+  const unsupported = { ...evidence, reproduction: { input: "price({ kilograms: 3 })" } };
+  expect(await review(unsupported)).toMatchObject({ approved: false, note: expect.stringContaining("could not bind") });
+  expect(await review({ ...evidence, draftFailure: { replayedTestSources: [{ content: "assert price({ kilograms: 3 }) == 6" }] } }))
+    .toMatchObject({ approved: false });
+  expect(reviewer.observations).toHaveLength(0);
+  expect(await review(evidence)).toMatchObject({ approved: false, note: expect.stringContaining("Public basis for input") });
+  expect(await review(evidence)).toMatchObject({ approved: false, note: expect.stringContaining("specific reported defect") });
+  expect(await review(evidence)).toMatchObject({ approved: false, note: expect.stringContaining("Public basis for expected") });
+  expect(await review(evidence)).toMatchObject({ approved: true });
+});
 
 it("deduplicates repeated file versions so a raw input over 160k needs only one review", async () => {
   const evidence = input(12, true);

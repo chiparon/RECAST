@@ -160,6 +160,7 @@ interface EdgeDraft {
 }
 
 const ignoredDirectoryNames = new Set([
+  '.venv',
   '.git',
   '.forexplore',
   '.gradle',

@@ -55,6 +55,7 @@ export interface RepositoryStructuralScanner {
 }
 
 const ignoredDirectoryNames = new Set([
+  '.venv',
   '.git',
   '.forexplore',
   '.recast-build',

@@ -6,7 +6,16 @@
   "exports": {
     "./function-group-runtime": "./src/function-group-runtime.ts",
     "./test-artifacts": "./src/host/test-artifacts.ts",
-    "./types": "./src/types.ts"
+    "./types": "./src/types.ts",
+    "./test-case-reports": "./src/host/testing/test-case-reports.ts",
+    "./test-authoring-failure": "./src/host/testing/test-authoring-failure.ts",
+    "./python-environment": "./src/host/testing/python-environment.ts",
+    "./project-files": "./src/host/tools/project-files.ts",
+    "./output-limit-error": "./src/host/agent/output-limit-error.ts",
+    "./chat-model": "./src/host/agent/chat-model.ts",
+    "./messages": "./src/host/agent/messages.ts",
+    "./python-entries": "./src/host/testing/python-entries.ts",
+    "./contract-call": "./src/host/verification/contract-call.ts"
   },
   "scripts": {
     "test": "vitest run src"
