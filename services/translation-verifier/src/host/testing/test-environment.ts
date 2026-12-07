@@ -1,8 +1,9 @@
+import { dotnetProject, fileExists, javaBuildFile, nodeFramework, readText, wrapperOrCommand } from "./project-toolchain.js";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { nativeCmakeSettings } from "../../../../../scripts/native-cmake.mjs";
 import { MAVEN_COVERAGE_GOALS } from "./test-runner.js";
-import { access, lstat, mkdir, readFile, realpath, stat, readdir, writeFile } from "node:fs/promises";
+import { lstat, mkdir, realpath, stat, readdir, writeFile } from "node:fs/promises";
 import { join, relative, resolve, sep } from "node:path";
 import type { VerificationInput } from "../../types.js";
 import { retainedTestDirectory, retainedTestRoot } from "../test-artifacts.js";
@@ -159,26 +160,7 @@ export async function resolveTestEnvironment(
 }
 
 async function javaConfiguration(root: string) {
-  const pom = join(root, "pom.xml");
-  const gradle = join(root, "build.gradle");
-  const gradleKotlin = join(root, "build.gradle.kts");
-  const candidates = [
-    ...(await fileExists(pom) ? [{ framework: "maven" as const, config: pom }] : []),
-    ...(await fileExists(gradle)
-      ? [{ framework: "gradle" as const, config: gradle }]
-      : []),
-    ...(await fileExists(gradleKotlin)
-      ? [{ framework: "gradle" as const, config: gradleKotlin }]
-      : []),
-  ];
-  if (candidates.length === 0) {
-    throw new Error("Could not find a Maven or Gradle configuration for the Java target project.");
-  }
-  if (candidates.length > 1 && candidates.some((candidate) => candidate.framework !== candidates[0]?.framework)) {
-    throw new Error("Java target project has ambiguous Maven and Gradle configurations.");
-  }
-
-  const candidate = candidates[0];
+  const candidate = await javaBuildFile(root);
   const config = await readText(candidate.config);
   const configuredRoots = candidate.framework === "maven"
     ? mavenTestSourceRoots(config)
@@ -273,34 +255,6 @@ async function createMavenHarness(root: string, productionPom: string, compiled:
   };
 }
 
-async function dotnetProject(root: string): Promise<{ path: string; testDirectory?: string }> {
-  const entries = await readdir(root, { recursive: true });
-  const projects: string[] = [];
-  for (const name of entries) {
-    const path = name.replaceAll("\\", "/");
-    // Host harnesses are resolved explicitly below so resumed runs keep the
-    // same project and test root without treating them as user test projects.
-    if (!path.endsWith(".csproj") || path.split("/").some(part => ["obj", "bin", ".git", ".translation-verifier-tests", ".recast-tests"].includes(part))) continue;
-    const text = await readText(join(root, path));
-    if (/<IsTestProject>\s*true\s*<\/IsTestProject>/i.test(text) || /Include=["']Microsoft\.NET\.Test\.Sdk["']/i.test(text)) projects.push(path);
-  }
-  if (projects.length > 1) throw new Error("C# target project must contain exactly one standard dotnet test project.");
-  if (projects.length === 1) {
-    const project = projects[0]!;
-    const directory = project.includes("/") ? project.slice(0, project.lastIndexOf("/")) : "";
-    if (!directory) throw new Error("C# test project must be in a dedicated test directory.");
-    return { path: project, testDirectory: directory };
-  }
-
-  // Keep a stable Host-owned xUnit harness when the production skeleton has
-  // no standard test project, without adding test dependencies to production.
-  const productionProjects = entries
-    .map((name) => name.replaceAll("\\", "/"))
-    .filter((name) => name.endsWith(".csproj") && !name.split("/").some((part) => ["obj", "bin", ".git", ".translation-verifier-tests", ".recast-tests"].includes(part)));
-  if (productionProjects.length !== 1) throw new Error("C# target project must contain one production project when no test project is present.");
-  return { path: productionProjects[0]! };
-}
-
 async function resolveDotnetEnvironment(root: string, retainedDirectory?: string): Promise<TestEnvironment> {
   const project = await dotnetProject(root);
   if (project.testDirectory) {
@@ -374,24 +328,7 @@ async function resolvePythonEnvironment(root: string): Promise<TestEnvironment> 
 }
 
 async function nodeConfiguration(root: string) {
-  const packagePath = join(root, "package.json");
-  if (!(await fileExists(packagePath))) {
-    throw new Error("Could not find package.json for the JavaScript or TypeScript target project.");
-  }
-  const packageJson = parseJson(await readText(packagePath), "package.json") as Record<string, unknown>;
-  const dependencies = {
-    ...asStringRecord(packageJson.dependencies),
-    ...asStringRecord(packageJson.devDependencies),
-    ...asStringRecord(packageJson.peerDependencies),
-  };
-  const script = asStringRecord(packageJson.scripts).test ?? "";
-  const hasJest = "jest" in dependencies || /\bjest\b/.test(script) || await anyFileExists(root, ["jest.config.js", "jest.config.cjs", "jest.config.mjs", "jest.config.json"]);
-  const hasVitest = "vitest" in dependencies || /\bvitest\b/.test(script) || await anyFileExists(root, ["vitest.config.js", "vitest.config.ts", "vitest.config.mjs", "vitest.config.cjs"]);
-  if (hasJest === hasVitest) {
-    throw new Error("Could not uniquely identify Jest or Vitest for the Node target project.");
-  }
-
-  const framework: TestFramework = hasJest ? "jest" : "vitest";
+  const { framework, packageJson } = await nodeFramework(root);
   const roots = (await nodeTestRoots(root, framework, packageJson))
     .filter((directory) => !isNodeProjectRoot(directory));
   return { framework, roots };
@@ -528,32 +465,8 @@ async function existingDirectory(path: string, label: string): Promise<string> {
   return canonical;
 }
 
-async function wrapperOrCommand(root: string, wrapper: string): Promise<string> {
-  const filename = process.platform === "win32" ? `${wrapper}.${wrapper === "mvnw" ? "cmd" : "bat"}` : wrapper;
-  if (await fileExists(join(root, filename))) return `./${filename}`;
-  return wrapper === "mvnw" ? "mvn" : "gradle";
-}
-
-async function readText(path: string): Promise<string> {
-  return readFile(path, "utf8");
-}
-
-async function fileExists(path: string): Promise<boolean> {
-  try {
-    await access(path);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 async function directoryExists(path: string): Promise<boolean> {
   try { return (await stat(path)).isDirectory(); } catch { return false; }
-}
-
-async function anyFileExists(root: string, names: readonly string[]): Promise<boolean> {
-  for (const name of names) if (await fileExists(join(root, name))) return true;
-  return false;
 }
 
 async function firstExistingFile(root: string, names: readonly string[]): Promise<string | undefined> {
@@ -562,21 +475,6 @@ async function firstExistingFile(root: string, names: readonly string[]): Promis
     if (await fileExists(path)) return path;
   }
   return undefined;
-}
-
-function parseJson(value: string, name: string): unknown {
-  try {
-    return JSON.parse(value);
-  } catch {
-    throw new Error(`Invalid JSON in ${name}.`);
-  }
-}
-
-function asStringRecord(value: unknown): Record<string, string> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return {};
-  return Object.fromEntries(
-    Object.entries(value).filter((entry): entry is [string, string] => typeof entry[1] === "string"),
-  );
 }
 
 function normalizeLanguage(value: string): "java" | "javascript" | "python" | "csharp" | "native" | "unsupported" {
