@@ -36,14 +36,14 @@ export async function extractProject(input, directory) {
   const archive = tar.extract();
   let bytes = 0, count = 0;
   async function writeEntry(header, entry) {
-      const { name, type, size = 0, mode = 0o644 } = header;
-      const parts = name.split('/');
-      if (type !== 'file' || parts.some(s => !s || s === '.' || s === '..' || excluded(s) ||
-        /[\\:\x00-\x1f<>"|?*]|[. ]$/.test(s) || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(s))) throw Error('Invalid project file: ' + name);
-      if (++count > 30000 || (bytes += size) > maxBytes) throw Error('Project exceeds the 512 MiB or 30000-file pipeline limit.');
-      const file = path.join(directory, ...parts);
-      await mkdir(path.dirname(file), { recursive: true });
-      await pipeline(entry, createWriteStream(file, { flags: 'wx', mode: mode & 0o755 }));
+    const { name, type, size = 0, mode = 0o644 } = header;
+    const parts = name.split('/');
+    if (type !== 'file' || parts.some(s => !s || s === '.' || s === '..' || excluded(s) ||
+      /[\\:\x00-\x1f<>"|?*]|[. ]$/.test(s) || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(s))) throw Error('Invalid project file: ' + name);
+    if (++count > 30000 || (bytes += size) > maxBytes) throw Error('Project exceeds the 512 MiB or 30000-file pipeline limit.');
+    const file = path.join(directory, ...parts);
+    await mkdir(path.dirname(file), { recursive: true });
+    await pipeline(entry, createWriteStream(file, { flags: 'wx', mode: mode & 0o755 }));
   }
   archive.on('entry', (header, entry, next) => {
     void writeEntry(header, entry).then(next, error => archive.destroy(error));

@@ -24,7 +24,7 @@ export function setupRemoteWorkbench(context: vscode.ExtensionContext, clientOnl
     if (!input) return;
     const url = serverUrl(input);
     const token = await vscode.window.showInputBox({ title: '服务器连接令牌', prompt: '由服务器管理员提供', password: true, ignoreFocusOut: true });
-    if (!token) return;
+    if (!token?.trim()) return;
     await new RemoteProjects(url, token.trim()).health();
     await context.secrets.store(secret(url), token.trim());
     await settings().update('projectServerUrl', url, vscode.ConfigurationTarget.Global);

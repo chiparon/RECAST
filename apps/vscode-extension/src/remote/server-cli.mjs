@@ -93,10 +93,24 @@ async function serve() {
   await access(path.join(__dirname, 'project-worker.cjs'));
   const directory = path.join(root, 'jobs');
   const controller = new AbortController();
-  const server = await createJobServer({ directory, users: async () => (await load()).users, execute: job => worker(config, job), log: value => console.log(value) });
+  let historyReady = Promise.resolve(), indexing = false;
+  async function execute(job) {
+    if (indexing) job.update('indexing', '等待共享历史仓完成索引');
+    const { signal } = job;
+    signal.throwIfAborted();
+    let abort;
+    const cancellation = new Promise((_, reject) => {
+      abort = () => reject(signal.reason);
+      signal.addEventListener('abort', abort, { once: true });
+    });
+    try { await Promise.race([historyReady, cancellation]); }
+    finally { signal.removeEventListener('abort', abort); }
+    return worker(config, job);
+  }
+  const server = await createJobServer({ directory, users: async () => (await load()).users, execute, log: value => console.log(value) });
   async function stop() { controller.abort(); await server.close(); }
   process.once('SIGTERM', stop); process.once('SIGINT', stop);
-  if (config.history.length) {
+  async function indexHistory() {
     let tick = 0;
     const spin = process.stderr.isTTY && setInterval(() => process.stderr.write('\r' + ['⠋','⠙','⠹','⠸'][tick++ % 4] + ' 准备共享历史仓…'), 125);
     try { await worker(config, { directory: root, signal: controller.signal, name: '共享历史仓', requirement: '',
@@ -107,6 +121,11 @@ async function serve() {
   await new Promise((resolve, reject) => { server.api.once('error', reject); server.api.listen(config.port, config.host, resolve); });
   const addresses = config.host === '0.0.0.0' ? Object.values(networkInterfaces()).flat().filter(ip => ip?.family === 'IPv4').map(ip => ip.address) : [config.host];
   console.log('RECAST 服务已就绪 · ' + addresses.map(host => 'http://' + host + ':' + server.api.address().port).join('  '));
+  if (config.history.length) {
+    indexing = true;
+    historyReady = indexHistory().finally(() => { indexing = false; });
+    void historyReady.catch(error => { if (!controller.signal.aborted) console.error('历史仓索引失败：' + error.message); });
+  }
 }
 async function main() {
   const [command = 'serve', name] = process.argv.slice(2);
