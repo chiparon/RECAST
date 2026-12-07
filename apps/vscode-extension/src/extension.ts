@@ -224,7 +224,7 @@ export function activate(context: vscode.ExtensionContext): void {
     return { url: loadSettings().adaptationApiUrl, extensionPath: context.extensionPath, workspaceRoot: workspaceRoot ?? serviceRoot,
       workspaceTranslation: Boolean(workspaceRoot),
       trusted: vscode.workspace.isTrusted, autoStart: configuration.get<boolean>('backend.autoStart', true),
-      dynamicPort: true,
+      dynamicPort: !process.env.RECAST_ADAPTATION_FIXED_PORT?.trim(),
       semanticPort: Number(new URL(semanticEndpoint).port),
       compileCommand: configuration.inspect<BackendLaunchConfiguration['compileCommand']>('backend.compileCommand')?.globalValue,
       verification: configuration.inspect<BackendLaunchConfiguration['verification']>('backend.verification')?.globalValue };

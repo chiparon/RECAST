@@ -16,15 +16,20 @@ import path from 'node:path';
 export const DEFAULT_ADAPTATION_API_URL = 'http://127.0.0.1:8788';
 
 function adaptationEndpoint(config: vscode.WorkspaceConfiguration): string {
+  const fixed = process.env.RECAST_ADAPTATION_FIXED_PORT?.trim();
+  if (fixed) return localAdaptationEndpoint(fixed, 'RECAST_ADAPTATION_FIXED_PORT');
   const configured = normaliseConfiguredPath(config.get<string>('adaptationApiUrl', DEFAULT_ADAPTATION_API_URL));
   const inspected = config.inspect<string>('adaptationApiUrl');
   const explicit = inspected?.workspaceFolderValue !== undefined || inspected?.workspaceValue !== undefined ||
     inspected?.globalValue !== undefined;
   if (explicit || configured !== DEFAULT_ADAPTATION_API_URL) return configured ?? DEFAULT_ADAPTATION_API_URL;
   const value = process.env.ADAPTATION_PORT?.trim();
-  if (!value) return DEFAULT_ADAPTATION_API_URL;
+  return value ? localAdaptationEndpoint(value, 'ADAPTATION_PORT') : DEFAULT_ADAPTATION_API_URL;
+}
+
+function localAdaptationEndpoint(value: string, name: string): string {
   const port = Number(value);
-  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('ADAPTATION_PORT must be a valid TCP port (1–65535).');
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error(`${name} must be a valid TCP port (1–65535).`);
   return `http://127.0.0.1:${port}`;
 }
 

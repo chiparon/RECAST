@@ -61,6 +61,18 @@ it('starts planning services without a target and enables translation after targ
   config.workspaceRoot = root;
   manager.dispose();
 });
+it('starts the managed backend on the fixed deployment loopback port', async () => {
+  const { manager, config, capabilities, launch } = await setup();
+  config.url = 'http://127.0.0.1:30005';
+  config.semanticPort = 30004;
+  capabilities.semanticQueryUrl = 'http://127.0.0.1:30004';
+  await manager.ensure();
+  expect((launch.mock.calls[0] as any)[2].env).toMatchObject({
+    ADAPTATION_HOST: '127.0.0.1', ADAPTATION_PORT: '30005',
+    SEMANTIC_QUERY_PORT_URL: 'http://127.0.0.1:30004',
+  });
+  manager.dispose();
+});
 it('reuses a compatible external backend without killing it', async () => {
   const { manager, launch, child } = await setup(true);
   await manager.ensure(); manager.dispose(); expect(launch).not.toHaveBeenCalled(); expect(child.kill).not.toHaveBeenCalled();

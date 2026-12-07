@@ -27,6 +27,16 @@ afterEach(() => {
 });
 
 describe('AI user settings', () => {
+  it('uses the deployment-fixed loopback port even with a saved endpoint', () => {
+    config.get.mockImplementation((key, fallback) => key === 'adaptationApiUrl' ? 'http://127.0.0.1:8788' : fallback);
+    config.inspect.mockImplementation(key => key === 'adaptationApiUrl'
+      ? { globalValue: 'http://127.0.0.1:8788' } : undefined);
+    vi.stubEnv('RECAST_ADAPTATION_FIXED_PORT', '30005');
+    expect(loadSettings().adaptationApiUrl).toBe('http://127.0.0.1:30005');
+    vi.stubEnv('RECAST_ADAPTATION_FIXED_PORT', '0');
+    expect(loadSettings).toThrow('RECAST_ADAPTATION_FIXED_PORT');
+  });
+
   it('uses the environment port only when no explicit endpoint is configured', () => {
     vi.stubEnv('ADAPTATION_PORT', '9134');
     expect(loadSettings().adaptationApiUrl).toBe('http://127.0.0.1:9134');
