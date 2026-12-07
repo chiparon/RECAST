@@ -7,20 +7,21 @@ export interface RepositoryProvider {
   apiKey: string;
 }
 type ProjectTool = { name: string; description: string; inputSchema: object };
-const projectTools = ['compile', 'edit_file', 'list_files', 'read_file', 'run_tests', 'write_file'];
+const sourceTools = ['compile', 'edit_file', 'list_files', 'read_file', 'write_file'];
 
 /** Codex may advertise built-ins in addition to dynamic tools even in read-only mode.
  * Present the registered project tools as plain Responses functions, as the CLI baseline does. */
 export async function openRepositoryProvider(provider: RepositoryProvider, tools: readonly ProjectTool[], signal: AbortSignal) {
   signal.throwIfAborted();
-  if (JSON.stringify(tools.map(tool => tool.name).sort()) !== JSON.stringify(projectTools)) throw Error('Invalid repository tool registration.');
+  const allowed = new Set(tools.map(tool => tool.name));
+  if (!sourceTools.every(tool => allowed.has(tool)) || allowed.size !== tools.length ||
+      allowed.size !== sourceTools.length + Number(allowed.has('run_tests'))) throw Error('Invalid repository tool registration.');
   const base = new URL(provider.baseUrl.replace(/\/+$/, '') + '/');
   if (!['http:', 'https:'].includes(base.protocol)) throw Error('Invalid repository model endpoint.');
   const token = randomBytes(32).toString('hex');
   const lifetime = new AbortController();
   const upstream = AbortSignal.any([signal, lifetime.signal]);
   const functions = tools.map(({ name, description, inputSchema }) => ({ type: 'function', name, description, parameters: inputSchema, strict: false }));
-  const allowed = new Set(projectTools);
   const usage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, requests: 0 };
   const server = createServer(async (req, res) => {
     try {

@@ -1,6 +1,7 @@
 import { resolveCodexCommand } from './codex-command';
 import { nativeProjectFeatures, runNativeProjectTurn, type NativeProjectTool } from './native-project-turn';
 import { openRepositoryProvider, type RepositoryProvider } from './repository-provider';
+import { repairReplayTool } from './repository-project-tools';
 
 interface Options {
   command: string;
@@ -43,6 +44,9 @@ export async function runRepositoryTurn(options: Options) {
     const turn = await runNativeProjectTurn({
       launcher, config, model: options.model, modelProvider: proxy ? 'recast_project' : undefined, effort: 'high',
       cwd, environment, tools, execute: options.execute, prompt: options.prompt, signal,
+      // Codex binds dynamic tool names at thread/start. The provider and the
+      // dispatcher expose only this turn's tools, even on a resumed owner.
+      resumeTool: options.retainSession && !tools.some(tool => tool.name === repairReplayTool.name) ? repairReplayTool : undefined,
       sessionId: options.sessionId, retainSession: options.retainSession ?? Boolean(options.sessionId),
     });
     if (turn.error) throw Error(turn.error);

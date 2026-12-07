@@ -31,14 +31,14 @@ it("validates repository guide identities, production paths and provenance metad
     sources: [{ ...guides[0]!.sources![0], root: "/hidden-history" }] }] })).toThrow("Invalid repository guide source");
 });
 
-it.each([false, true])("keeps repository guidance scoped and only publishes a checked candidate (fail public checks: %s)", async (failPublicChecks) => {
+it.each([false, true])("keeps repository guidance scoped and only publishes a checked candidate (fail build: %s)", async (failBuild) => {
   const root = await mkdtemp(join(tmpdir(), "codex-repository-guide-handoff-"));
   const tools = await mkdtemp(join(tmpdir(), "codex-repository-guide-cli-"));
   const cli = join(tools, "codex.mjs");
   const runtime = new CodexWorkspaceTranslationRuntime({ workspaceRoot: root, codexCommand: cli,
-    compileCommand: { executable: process.execPath, args: ["--check", "main.mjs"] }, repositorySession: {}, maxModelTurns: 2,
-    ...(failPublicChecks ? { translatorPublicTests: { protectedFiles: [], command: { executable: process.execPath,
-      args: ["-e", "console.error('public failure sentinel'); process.exit(1)"] } } } : {}) });
+    compileCommand: { executable: process.execPath, args: failBuild
+      ? ["-e", "console.error('build failure sentinel'); process.exit(1)"] : ["--check", "main.mjs"] },
+    repositorySession: {}, maxModelTurns: 2 });
   try {
     await mkdir(join(root, "evaluation"));
     await mkdir(join(root, ".forexpore", "history-views", "old", "source"), { recursive: true });
@@ -67,7 +67,9 @@ lines.on('line', line=>{
   }
   if (m.method==='initialize') send({id:m.id,result:{}});
   if (m.method==='thread/start') {
-    if(m.params.sandbox!=='read-only'||m.params.dynamicTools.length!==6) process.exit(11);
+    const flat=m.params.dynamicTools.filter(t=>t.type==='function');
+    const repair=m.params.dynamicTools.find(t=>t.type==='namespace'&&t.name==='verifier');
+    if(m.params.sandbox!=='read-only'||flat.length!==5||flat.some(t=>t.name==='run_tests')||!repair?.tools.some(t=>t.name==='run_tests'&&t.deferLoading)) process.exit(11);
     send({id:m.id,result:{thread:{id:'test-session'}}});
   }
   if (m.method==='thread/resume') {
@@ -76,9 +78,10 @@ lines.on('line', line=>{
     send({id:m.id,result:{thread:{id:'test-session'}}});
   }
   if (m.method!=='turn/start')return;
-  if(m.params.effort!=='high'||!m.params.input[0].text.includes(resumed?'public failure sentinel':'Use the helper to normalize'))process.exit(12);
+  if(m.params.effort!=='high'||!m.params.input[0].text.includes(resumed?'build failure sentinel':'Use the helper to normalize'))process.exit(12);
   send({id:m.id,result:{turn:{id:'test-turn'}}});
   (async()=>{
+    if('moduleTests' in await call('list_files',{})) throw Error('Unexpected test inventory');
     const guide=await call('read_file',{path:'CODEX_REPOSITORY_GUIDES.md'});
     if(!guide.content.includes('USE_HELPER_VALUE=42')||guide.content.includes('could not open'))throw Error('Guide mismatch');
     for (const name of ['evaluation/original.mjs','history-view/source/original.mjs']) {
@@ -102,10 +105,10 @@ lines.on('line', line=>{
       await new Promise(resolve => setTimeout(resolve, 20));
       result = runtime.get(started.id);
     }
-    if (failPublicChecks) {
+    if (failBuild) {
       expect(result.status, result.error).toBe("failed");
-      expect(result.error).toContain("Public project tests failed: public failure sentinel");
-      expect(result.compilations.map(check => check.success)).toEqual([true, false, true, false]);
+      expect(result.error).toContain("Public project compilation failed: build failure sentinel");
+      expect(result.compilations.map(check => check.success)).toEqual([false, false]);
       expect(result.agent?.stages?.map(stage => stage.sessionId)).toEqual(["test-session", "test-session"]);
       expect(result.changes).toEqual([]);
       expect(await readFile(join(root, "helper.mjs"), "utf8")).toBe("export const value = 0;");

@@ -18,15 +18,16 @@ export type FrozenRepairReplay = ((changes: ReadonlyMap<string, string>, signal:
 const objectTool = (name: string, description: string, properties: Record<string, unknown> = {}) => ({
   name, description, inputSchema: { type:'object', properties, additionalProperties:false, required:[] },
 });
-export const repositoryTools = [
-  objectTool('list_files', 'List the supplied workspace inventory, writable files and module tests.'),
+const sourceTools = [
+  objectTool('list_files', 'List the supplied workspace inventory and writable files.'),
   ...workspaceTranslatorTools.filter(tool => ['read_file', 'write_file', 'edit_file'].includes(tool.name))
     .map(({name,description,inputSchema}) => ({name,description,inputSchema})),
-  objectTool('compile', 'Run the public project build.'),
-  objectTool('run_tests', 'Run public project tests or a listed module. The public-call module compares a qualified Python call with literal arguments and a verbatim requirementQuote naming the public operation. Optional strings projection compares the string forms of a returned iterable.', {
-    module: {type:'string'}, call: {type:'string'}, requirementQuote: {type:'string'}, projection: {type:'string', enum:['strings']},
-  }),
+  objectTool('compile', 'Build the current staged project.'),
 ];
+
+export const repairReplayTool = objectTool('run_tests', 'Replay the assigned Verifier cases on current edits. list_files includes available module selections.', {
+  module: {type:'string'}, call: {type:'string'}, requirementQuote: {type:'string'}, projection: {type:'string', enum:['strings']},
+});
 
 export function repositoryProjectTools(input: {
   root: string; requirement: string; visible: readonly string[]; writable: readonly string[];
@@ -39,7 +40,7 @@ export function repositoryProjectTools(input: {
     publicCalls?: boolean;
     run(changes: ReadonlyMap<string, string>, check?: RepairCheck): ReturnType<FrozenRepairReplay>;
   };
-  compile(): Promise<unknown>; test?(): Promise<unknown>;
+  compile(): Promise<unknown>;
 }) {
   const available = new Set([...input.visible,...input.writable]);
   const readFiles = input.task ? input.task.readFiles.filter(file=>available.has(file)) : [...available].sort();
@@ -48,8 +49,8 @@ export function repositoryProjectTools(input: {
   const modules = input.task?.modules.filter(module=>allowed.has(module.path)) ?? input.writable.map(path=>({name:path,path}));
   const writeFiles = [...new Set([...modules.map(module=>module.path), ...input.writable])];
   for (const file of writeFiles) if (!readFiles.includes(file)) readFiles.push(file);
-  const inventory = { readFiles, writeFiles, moduleTests: input.repairTests
-    ? ['frozen', ...(input.repairTests.neighbors ?? []), ...(input.repairTests.publicCalls ? ['public-call'] : [])] : [],
+  const inventory = { readFiles, writeFiles, ...(input.repairTests ? { moduleTests:
+    ['frozen', ...(input.repairTests.neighbors ?? []), ...(input.repairTests.publicCalls ? ['public-call'] : [])] } : {}),
     ...(input.frozenTests ? { frozenTests: input.frozenTests.paths } : {}) };
   const stagedChanges = new Map(input.repairTests?.initialChanges);
   const hashes = new Map<string, string|null>();
@@ -67,8 +68,8 @@ export function repositoryProjectTools(input: {
   async function execute(name: string,args: Record<string,unknown>) {
     if (name==='list_files') return {...inventory,...(roots.length?{readOnlyHistory:roots}:{})};
     if (name==='compile') return input.compile();
-    if (name==='run_tests') {
-      if (args.module === 'public-call' && input.repairTests?.publicCalls) {
+    if (name==='run_tests' && input.repairTests) {
+      if (args.module === 'public-call' && input.repairTests.publicCalls) {
         if (Object.keys(args).some(key => !['module', 'call', 'requirementQuote', 'projection'].includes(key)) ||
             typeof args.call !== 'string' || !args.call.trim() || args.call.length > 2_000 ||
             typeof args.requirementQuote !== 'string' || !args.requirementQuote.trim() || args.requirementQuote.length > 2_000 ||
@@ -78,13 +79,11 @@ export function repositoryProjectTools(input: {
         });
       }
       if (Object.keys(args).some(key => key !== 'module')) throw Error('run_tests accepts only a listed module selection.');
-      if (args.module === 'frozen' && input.repairTests) return input.repairTests.run(new Map(stagedChanges));
-      if (typeof args.module === 'string' && input.repairTests?.neighbors?.includes(args.module)) {
+      if (args.module === undefined || args.module === 'frozen') return input.repairTests.run(new Map(stagedChanges));
+      if (typeof args.module === 'string' && input.repairTests.neighbors?.includes(args.module)) {
         return input.repairTests.run(new Map(stagedChanges), { neighbor: args.module });
       }
-      if (args.module !== undefined) throw Error('Unknown public test selection');
-      if (!input.test) throw Error('No public project tests configured.');
-      return input.test();
+      throw Error('Unknown Verifier test selection');
     }
     const file = args.path;
     if (typeof file!=='string') throw Error('File path required.');
@@ -115,5 +114,5 @@ export function repositoryProjectTools(input: {
     const updated=hash(after);hashes.set(file,updated);
     return {path:file,hash:updated};
   }
-  return {prompt,execute,inventory};
+  return {prompt,execute,inventory,tools:input.repairTests ? [...sourceTools, repairReplayTool] : sourceTools};
 }

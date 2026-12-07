@@ -19,6 +19,7 @@ type NativeProjectTurnOptions = {
   cwd: string;
   environment: NodeJS.ProcessEnv;
   tools: readonly NativeProjectTool[];
+  resumeTool?: NativeProjectTool;
   execute(name: string, args: Record<string, unknown>): Promise<unknown>;
   prompt: string;
   sessionId?: string;
@@ -28,7 +29,7 @@ type NativeProjectTurnOptions = {
   signal: AbortSignal;
 };
 
-const instructions = 'Use the supplied project tools for all reads, edits and public checks. Only listed writable files may be changed. Finish by returning your final response.';
+const instructions = 'Use the supplied project tools to read, edit and build the project. Only listed writable files may be changed. Finish by returning your final response.';
 
 export const nativeProjectFeatures = {
   shell_tool: false,
@@ -142,7 +143,13 @@ export async function runNativeProjectTurn(options: NativeProjectTurnOptions) {
       ? await request('thread/resume', { ...params, threadId: options.sessionId })
       : await request('thread/start', {
         ...params, ephemeral: !options.retainSession,
-        dynamicTools: tools.map(tool => ({ type: 'function', ...tool, deferLoading: false })),
+        dynamicTools: [
+          ...tools.map(tool => ({ type: 'function', ...tool, deferLoading: false })),
+          ...(options.resumeTool ? [options.modelProvider
+            ? { type: 'function', ...options.resumeTool, deferLoading: false }
+            : { type: 'namespace', name: 'verifier', description: 'Replay a case assigned during repair.',
+                tools: [{ type: 'function', ...options.resumeTool, deferLoading: true }] }] : []),
+        ],
       });
     const threadId: string = thread.thread.id;
     if (options.preflightOnly) {

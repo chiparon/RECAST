@@ -2,6 +2,8 @@
 
 服务器保存历史仓、索引和模型配置。插件上传项目和需求，可以关闭后重新打开查看任务。生成结果下载到单独的目录。
 
+提交项目只需需求和骨架。Translator 实现并编译代码，Verifier 根据需求编写测试。验出缺陷后，Translator 可以在返修会话里重跑对应的用例。
+
 ## Linux
 
 1. 在已有 RECAST Linux 环境中解压服务端包。准备 Node.js 24、Git、Codex CLI、SeekDB 和所用项目的编译、测试工具。已有麒麟部署的运行配置会由任务进程自动读取。若 Node.js 来自麒麟离线包，先将该包的 `runtime/bin` 加入当前账号的 `PATH`。其它环境可以沿用本地工作台的 `CODE_INTELLIGENCE_*` 环境变量，默认 SeekDB 为 `127.0.0.1:2881` 的 `recast` 库。

@@ -327,11 +327,6 @@
                 }
               }
             },
-            "translatorRunTests": {
-              "type": "boolean",
-              "default": false,
-              "description": "允许 Translator 在暂存代码上调用同一个固定公开测试命令。命令只取自受信任的用户设置，结果作为反馈。"
-            },
             "protectedFiles": {
               "type": "array",
               "minItems": 1,

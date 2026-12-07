@@ -129,7 +129,7 @@ export interface ProjectPipelineRun {
   configuration?: {
     workflow?: 'repository' | 'modules';
     compileCommand: WorkspaceCompileCommand;
-    verification?: { command: WorkspaceCompileCommand; protectedFiles: string[]; translatorRunTests?: boolean };
+    verification?: { command: WorkspaceCompileCommand; protectedFiles: string[] };
     verifierBudget?: ProjectVerifierBudget;
   };
   stage: ProjectPipelineStage;

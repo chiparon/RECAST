@@ -3,8 +3,10 @@ import type { AddressInfo } from 'node:net';
 import { expect, it } from 'vitest';
 import { openRepositoryProvider } from './repository-provider';
 
-it('only offers the six registered tools upstream and rejects unregistered calls before they reach Codex', async () => {
-  const tools = ['list_files','read_file','write_file','edit_file','compile','run_tests'].map(name => ({ name, description: name, inputSchema: { type: 'object' } }));
+it.each([false, true])('only offers this turn’s tools upstream (Verifier replay: %s)', async repair => {
+  const names = ['list_files','read_file','write_file','edit_file','compile'];
+  if (repair) names.push('run_tests');
+  const tools = names.map(name => ({ name, description: name, inputSchema: { type: 'object' } }));
   const seen: { tools: { name: string }[]; input: unknown[]; store: boolean }[] = [];
   let upstreamKey = '';
   let unexpected = false;
@@ -13,7 +15,7 @@ it('only offers the six registered tools upstream and rejects unregistered calls
     for await (const chunk of request) chunks.push(Buffer.from(chunk));
     upstreamKey = request.headers.authorization ?? '';
     seen.push(JSON.parse(Buffer.concat(chunks).toString()));
-    const item = { type: 'function_call', name: unexpected ? 'exec_command' : 'read_file' };
+    const item = { type: 'function_call', name: unexpected ? (repair ? 'exec_command' : 'run_tests') : names.at(-1) };
     reply.writeHead(200, { 'Content-Type': 'text/event-stream' }).end('data: ' + JSON.stringify({ type: 'response.output_item.done', item }) + '\n\n');
   });
   await new Promise<void>(resolve => upstream.listen(0, '127.0.0.1', resolve));

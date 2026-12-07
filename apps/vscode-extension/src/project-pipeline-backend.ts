@@ -6,7 +6,6 @@ import { integrationGuards, retainedCaseId, runRetainedSuiteReplay } from './pro
 import { proposeProjectDefectRepair, reviewProjectRepairTests } from './project-defect-repair-backend';
 import type { ProjectDefectPorts } from './project-defect-repair';
 import type { IntegrationGuard } from '@forexplore/adaptation-service/integration-repair-review';
-import type { TranslatorPublicTests } from '@forexplore/adaptation-service/codex-public-tests';
 import type { FrozenRepairReplay } from '@forexplore/adaptation-service/repository-project-tools';
 import type { RepositoryReferences, RepositoryTaskInput } from '@forexplore/adaptation-service/repository-references';
 import type { RepositoryProvider } from '@forexplore/adaptation-service/repository-provider';
@@ -26,7 +25,7 @@ const codexService = () => require('@forexplore/adaptation-service/codex-workspa
   CodexWorkspaceTranslationRuntime: new (options: { workspaceRoot: string; compileCommand: WorkspaceCompileCommand; codexHome: string; codexModel: string;
     codexCommand?: string; timeoutMs: number | null; maxVerificationRepairs: number; environment: NodeJS.ProcessEnv;
     integrationGuards?: IntegrationGuard[]; pythonInterpreter?: string; stagingProtectedFiles?: string[]; publicBuildFiles?: readonly string[]; deferForProviders?: Hooks['deferForProviders']; onTranslatorStart?(): void;
-    repositorySession?: { id?: string; home?: string }; translatorPublicTests?: TranslatorPublicTests; frozenRepairReplay?: FrozenRepairReplay;
+    repositorySession?: { id?: string; home?: string }; frozenRepairReplay?: FrozenRepairReplay;
     repositoryReferences?: RepositoryReferences; repositoryTask?: RepositoryTaskInput; repositoryProvider?: RepositoryProvider }) => CodexRuntime;
 };
 import {
@@ -316,14 +315,11 @@ export class ProjectPipelineBackend {
         return draft;
       }).catch(() => undefined);
     };
-    const publicTests = run.configuration?.verification;
     this.runtime = this.drivers.runtime({ workspaceRoot: root, compileCommand: this.options.compileCommand(),
+      publicBuildFiles: run.configuration?.verification?.protectedFiles,
       repositoryTask: this.options.repositoryTask,
       ...(repository ? { repositoryReferences: this.references,
         repositoryProvider: { baseUrl: this.model!.apiBase, apiKey: this.model!.apiKey } } : {}),
-      ...(!integration && publicTests?.translatorRunTests ? {
-        translatorPublicTests: { command: publicTests.command, protectedFiles: publicTests.protectedFiles },
-      } : {}),
       ...(integration ? { integrationGuards: [
         ...await integrationGuards(root, verificationSubjects(run).map(item => item.id)),
         ...(run.configuration?.verification ? [{ id: 'configured-acceptance', command: run.configuration.verification.command,
@@ -486,10 +482,8 @@ export class ProjectPipelineBackend {
     return proposeProjectDefectRepair(task, run, hooks, {
       pythonInterpreter, baselines: this.repairBaselines,
       start: async (root, request, assignment, feedback, protectedFiles, frozenRepairReplay) => {
-        const publicTests = run.configuration?.verification;
         const runtime = this.drivers.runtime({ workspaceRoot: root, compileCommand: this.options.compileCommand(), stagingProtectedFiles: protectedFiles, frozenRepairReplay,
-          publicBuildFiles: publicTests?.protectedFiles,
-          ...(publicTests?.translatorRunTests ? { translatorPublicTests: { command: publicTests.command, protectedFiles: publicTests.protectedFiles } } : {}),
+          publicBuildFiles: run.configuration?.verification?.protectedFiles,
           repositoryReferences: this.references, repositoryTask: this.options.repositoryTask,
           ...(this.repositorySession ? { repositoryProvider: { baseUrl: this.model!.apiBase, apiKey: this.model!.apiKey } } : {}),
           pythonInterpreter: this.options.pythonInterpreter?.(), codexHome: this.home!.path, codexModel: this.model!.model,

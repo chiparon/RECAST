@@ -61,15 +61,33 @@ export async function initializeSchema(
   let phase = '连接数据库';
   try {
     report({ stage: 'initializing', message: '正在检查索引数据库版本…' });
-    connection = await pool.getConnection();
-    phase = '等待数据库升级锁';
-    while (!acquired) {
-      const [rows] = await connection.query<RowDataPacket[]>('SELECT GET_LOCK(?, 1) AS acquired', [lock]);
-      acquired = Number(rows[0]?.acquired) === 1;
-      if (acquired) break;
-      if (rows[0]?.acquired == null) throw new Error('数据库无法取得升级锁，请检查数据库版本和权限。');
+    let backoffMs = 100;
+    let lastConflict: unknown;
+    while (true) {
+      phase = '连接数据库';
+      connection ??= await pool.getConnection();
+      phase = '等待数据库升级锁';
+      try {
+        const [rows] = await connection.query<RowDataPacket[]>('SELECT GET_LOCK(?, 1) AS acquired', [lock]);
+        acquired = Number(rows[0]?.acquired) === 1;
+        if (acquired) break;
+        if (rows[0]?.acquired == null) throw new Error('数据库无法取得升级锁，请检查数据库版本和权限。');
+      } catch (error) {
+        const errno = databaseErrorCode(error);
+        if (errno !== 6002 && errno !== 1213 && errno !== 1205) throw error;
+        // SeekDB can abort the lock waiter's transaction. End that session
+        // before retrying so neither its transaction nor its lock can leak.
+        connection.destroy();
+        connection = undefined;
+        lastConflict = error;
+      }
       report({ stage: 'waiting', message: '另一窗口正在初始化索引数据库，完成后将自动继续…' });
-      if (Date.now() >= deadline) throw new Error('等待索引数据库升级超时，请稍后重试；已有数据已保留。');
+      if (!connection) {
+        const delayMs = Math.min(deadline - Date.now(), backoffMs * (0.5 + Math.random() / 2));
+        if (delayMs > 0) await new Promise(resolve => setTimeout(resolve, Math.ceil(delayMs)));
+        backoffMs = Math.min(1000, backoffMs * 2);
+      }
+      if (Date.now() >= deadline) throw new Error('等待索引数据库升级超时，请稍后重试；已有数据已保留。', { cause: lastConflict });
     }
     // DDL on an existing corpus can take minutes; keep its budget separate from search.
     await connection.query(`SET SESSION ob_query_timeout = ${Math.ceil(timeoutMs * 1000)}`);

@@ -42,6 +42,50 @@ it('waits for another host before inspecting or changing the schema', async () =
   expect(progress.mock.calls.at(-1)?.[0].stage).toBe('ready');
 });
 
+it('reacquires the lock on a clean session when SeekDB requires a transaction rollback', async () => {
+  vi.useFakeTimers();
+  const { pool, connection: clean } = fixture();
+  const { connection: aborted } = fixture();
+  const conflict = Object.assign(new Error('transaction needs rollback'), { errno: 6002 });
+  aborted.query.mockRejectedValueOnce(conflict);
+  vi.mocked(pool.getConnection).mockResolvedValueOnce(aborted as unknown as PoolConnection);
+  const operation = vi.fn(async () => {});
+  const result = initializeSchema(pool, 'shared', operation);
+  const assertion = expect(result).resolves.toBeUndefined();
+  await Promise.all([assertion, vi.runAllTimersAsync()]);
+  expect(aborted.query).toHaveBeenCalledTimes(1);
+  expect(aborted.destroy).toHaveBeenCalledOnce();
+  expect(aborted.release).not.toHaveBeenCalled();
+  expect(clean.query.mock.calls[0][0]).toContain('GET_LOCK');
+  expect(operation).toHaveBeenCalledExactlyOnceWith(clean);
+  expect(clean.release).toHaveBeenCalledOnce();
+});
+
+it('stops retrying a rollback conflict at the deadline and never runs unlocked', async () => {
+  vi.useFakeTimers();
+  const { pool, connection, query } = fixture();
+  const conflict = Object.assign(new Error('transaction needs rollback'), { errno: 6002 });
+  query.mockRejectedValue(conflict);
+  const operation = vi.fn();
+  const result = initializeSchema(pool, 'shared', operation, { timeoutMs: 20 });
+  const assertion = expect(result).rejects.toThrow('等待索引数据库升级超时');
+  await Promise.all([assertion, vi.runAllTimersAsync()]);
+  expect(operation).not.toHaveBeenCalled();
+  expect(connection.release).not.toHaveBeenCalled();
+  expect(connection.destroy).toHaveBeenCalledOnce();
+});
+
+it('propagates an access error while acquiring the lock without retrying', async () => {
+  const { pool, query, connection } = fixture();
+  const denied = Object.assign(new Error('access denied'), { errno: 1142 });
+  query.mockRejectedValueOnce(denied);
+  const operation = vi.fn();
+  await expect(initializeSchema(pool, 'shared', operation)).rejects.toMatchObject({ cause: denied });
+  expect(pool.getConnection).toHaveBeenCalledOnce();
+  expect(operation).not.toHaveBeenCalled();
+  expect(connection.destroy).toHaveBeenCalledOnce();
+});
+
 it('rechecks the schema after a disconnected predecessor finishes its DDL', async () => {
   vi.useFakeTimers();
   const { pool } = fixture();

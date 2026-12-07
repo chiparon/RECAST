@@ -9,7 +9,7 @@ import type { FrozenRepairReplay } from './repository-project-tools';
 
 vi.mock('./repository-codex-turn', () => ({ runRepositoryTurn: vi.fn() }));
 
-it.each([true, false])('builds a resumed repair with frozen public inputs (public tests enabled: %s)', async enabled => {
+it('builds a resumed repair with protected build inputs', async () => {
   const root = await mkdtemp(join(tmpdir(), 'repair-build-'));
   const command = { executable: process.execPath, args: ['checks/build.cjs'] };
   await mkdir(join(root, 'checks'));
@@ -22,7 +22,6 @@ console.log('ran trusted build');`);
   const runtime = new CodexWorkspaceTranslationRuntime({
     workspaceRoot: root, compileCommand: command, codexCommand: process.execPath, repositorySession: { id: 'owner' },
     stagingProtectedFiles: ['checks/build.cjs','private.txt'], publicBuildFiles: ['checks/build.cjs'],
-    ...(enabled ? { translatorPublicTests: { command, protectedFiles: ['checks/build.cjs'] } } : {}),
   });
   vi.mocked(runRepositoryTurn).mockImplementationOnce(async options => {
     expect(options.sessionId).toBe('owner');
@@ -86,7 +85,7 @@ it('edits and replays the pinned assertion twice inside one resumed Translator t
     expect(await call('list_files', {})).toMatchObject({ moduleTests: ['frozen', 'public-call'] });
     expect(await call('read_file', { path: testPath })).toMatchObject({ content: testSource });
     await expect(call('write_file', { path: testPath, content: 'pass' })).rejects.toThrow('read-only');
-    await expect(call('run_tests', {})).rejects.toThrow('No public project tests configured');
+    expect(options.tools.map(tool => tool.name)).toContain('run_tests');
     await expect(call('run_tests', { module: 'some-other-suite' })).rejects.toThrow('Unknown');
     await expect(call('run_tests', { module: 'frozen', command: 'override' })).rejects.toThrow('only a listed');
     const edit = async (content: string) => {
@@ -94,7 +93,7 @@ it('edits and replays the pinned assertion twice inside one resumed Translator t
       await call('write_file', { path:'answer.txt', expectedHash: hash, content });
     };
     await edit('3');
-    expect(await call('run_tests', { module: 'frozen' })).toMatchObject({ success: false, cases: [{ message: 'observed 3' }] });
+    expect(await call('run_tests', {})).toMatchObject({ success: false, cases: [{ message: 'observed 3' }] });
     await edit('4');
     expect(await call('run_tests', { module: 'frozen' })).toMatchObject({ success: true, cases: [{ id: 'answer', status: 'passed' }] });
     expect(await call('run_tests', { module: 'public-call', call: 'billing.quote(1)', requirementQuote: 'Quoted public example.' }))
