@@ -65,10 +65,13 @@
     "viewsWelcome": [
       {
         "view": "forexplore.launcher",
-        "contents": "RECAST 工作台在编辑器区域打开。\n[打开工作台](command:forexplore.showPanel)\n[重新索引参考工程](command:forexplore.reindex)"
+        "contents": "RECAST 工作台在编辑器区域打开。\n[打开工作台](command:forexplore.showPanel)\n[连接项目服务器](command:forexplore.connectProjectServer)\n[重新索引参考工程](command:forexplore.reindex)"
       }
     ],
     "commands": [
+      { "command": "forexplore.connectProjectServer", "title": "RECAST: 连接项目服务器" },
+      { "command": "forexplore.remoteSubmit", "title": "RECAST: 提交项目到服务器" },
+      { "command": "forexplore.remoteProjects", "title": "RECAST: 查看远程任务" },
       {
         "command": "forexplore.showPanel",
         "title": "RECAST: 打开智能开发工作台"
@@ -125,6 +128,10 @@
     "configuration": {
       "title": "RECAST",
       "properties": {
+        "forexplore.projectServerUrl": {
+          "type": "string", "scope": "machine", "default": "",
+          "description": "通过 RECAST: 连接项目服务器 配置。留空使用本地工作台。"
+        },
         "forexplore.verifier.pythonPath": {
           "type": "string",
           "scope": "machine",
@@ -357,6 +364,7 @@
     "package:release": "node package-release.mjs"
   },
   "dependencies": {
+    "tar-stream": "2.2.0",
     "@forexplore/adaptation-service": "0.1.0",
     "@forexplore/adaptation-http-adapter": "0.1.0",
     "@forexplore/code-indexer": "0.1.0",

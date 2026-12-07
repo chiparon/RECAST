@@ -69,6 +69,8 @@ for (const name of agentSkillNames) {
 for (const [source, output] of [
   [path.join(workspaceDirectory, 'services/adaptation-service/src/server.ts'), 'adaptation-server.cjs'],
   [path.join(extensionDirectory, 'src/workspace-compile.ts'), 'workspace-compile.cjs'],
+  [path.join(extensionDirectory, 'src/remote/server-cli.mjs'), 'project-server.cjs'],
+  [path.join(extensionDirectory, 'src/remote/pipeline-worker.ts'), 'project-worker.cjs'],
 ]) await esbuild.build({ entryPoints: [source], bundle: true, outfile: path.join(extensionOutputDirectory, output),
   format: 'cjs', platform: 'node', target: 'node20', external: nativeRuntimePackages, logLevel: 'info' });
 const indexerRequire = createRequire(path.join(workspaceDirectory, 'services', 'code-indexer', 'package.json'));
