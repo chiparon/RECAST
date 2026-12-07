@@ -63,7 +63,7 @@ async function complete(
   const apiKey = resolveModelApiKey(options.apiKey);
   const config = modelSettingsScope.getStore();
   const model = config ?? options.modelConfig ?? deepSeekModelConfig;
-  const provider = config?.provider ?? 'deepseek';
+  const provider = config?.provider ?? options.modelConfig?.provider ?? 'deepseek';
   const maxTokens = config?.maxOutputTokens ?? 8192;
   const anthropic = provider === 'anthropic';
   const body = anthropic ? {

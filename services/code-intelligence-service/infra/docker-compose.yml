@@ -2,7 +2,8 @@ services:
   seekdb:
     # Pinned: SeekDB upgrades may change on-disk format. Bump deliberately,
     # after `npm run data:backup`, never by pulling a moving tag.
-    image: oceanbase/seekdb:1.3.0.0-100000092026051510@sha256:e3a46b6520fa6b6fb7949d03b8c6f22cef180e6c84953b839ad56a358d34932d
+    image: ${SEEKDB_IMAGE:-oceanbase/seekdb:1.3.0.0-100000092026051510@sha256:e3a46b6520fa6b6fb7949d03b8c6f22cef180e6c84953b839ad56a358d34932d}
+    pull_policy: ${SEEKDB_PULL_POLICY:-missing}
     container_name: ${SEEKDB_CONTAINER:-forexplore-seekdb}
     restart: unless-stopped
     ports:

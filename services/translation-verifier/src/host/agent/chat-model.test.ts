@@ -109,6 +109,23 @@ describe("createTranslationVerifierChatModel", () => {
     expect(JSON.stringify(calls[0]!.body)).not.toContain("sk-verifier-secret");
   });
 
+  it("uses a custom OpenAI-compatible endpoint without sending DeepSeek options", async () => {
+    const { calls, request } = recordingFetch([okResponse()]);
+    const model = createTranslationVerifierChatModel({
+      apiKey: "test-key",
+      provider: "custom",
+      apiBase: "https://example.test/gateway/v1",
+      model: "org/custom-model",
+      request,
+    });
+
+    await expect(model.invoke("hello")).resolves.toMatchObject({ content: "ok" });
+    expect(calls[0]!.url).toBe("https://example.test/gateway/v1/chat/completions");
+    expect(calls[0]!.headers.get("authorization")).toBe("Bearer test-key");
+    expect(calls[0]!.body.model).toBe("org/custom-model");
+    expect(calls[0]!.body).not.toHaveProperty("thinking");
+  });
+
   it("retries a successful request after one transient failure", async () => {
     const { calls, request } = recordingFetch([
       new Response("temporary", { status: 500 }),

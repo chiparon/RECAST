@@ -2,6 +2,7 @@ import { ChatOpenAI } from "@langchain/openai";
 import { HumanMessage, type BaseMessage } from "@langchain/core/messages";
 import type { CallbackManagerForLLMRun } from "@langchain/core/callbacks/manager";
 import type { ChatResult } from "@langchain/core/outputs";
+import type { LlmProvider } from "@forexplore/contracts";
 import { VerifierOutputLimitError } from "./output-limit-error.js";
 
 /** Credential is a caller-owned value or a late resolver; it never becomes prompt text. */
@@ -32,6 +33,7 @@ export type TranslationVerifierChatModelOptions = {
   apiKey: TranslationVerifierApiKey;
   apiBase?: string;
   model?: string;
+  provider?: LlmProvider;
   /** null delegates output length to the provider; omitted uses the verifier default. */
   maxOutputTokens?: number | null;
   temperature?: number;
@@ -79,7 +81,7 @@ export function createTranslationVerifierChatModel(
       maxRetries: 0,
       fetch: request,
     },
-    modelKwargs: { thinking: { type: "disabled" } },
+    ...((options.provider ?? "deepseek") === "deepseek" ? { modelKwargs: { thinking: { type: "disabled" } } } : {}),
   });
   model.outputLimitRetries = outputRetries;
   model.onOutputLimitRetry = options.onOutputLimitRetry;

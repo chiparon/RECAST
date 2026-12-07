@@ -5,7 +5,7 @@ export const LLM_PRESETS = {
   anthropic: { label: 'Anthropic / Claude', apiBase: 'https://api.anthropic.com/v1', model: 'claude-sonnet-4-6' },
   gemini: { label: 'Google Gemini', apiBase: 'https://generativelanguage.googleapis.com/v1beta/openai', model: 'gemini-2.5-flash' },
   qwen: { label: '通义千问', apiBase: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-plus' },
-  custom: { label: '自定义 OpenAI 兼容接口', apiBase: 'http://127.0.0.1:11434/v1', model: 'qwen3' },
+  custom: { label: '其它', apiBase: '', model: '' },
 } as const;
 export type LlmProvider = keyof typeof LLM_PRESETS;
 export const OUTPUT_TOKEN_LIMITS = [1024, 2048, 4096, 8192, 16384, 32768] as const;

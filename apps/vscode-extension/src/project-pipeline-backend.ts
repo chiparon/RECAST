@@ -36,7 +36,7 @@ import {
 } from '@forexplore/adaptation-service/project-pipeline';
 const plannerService = () => require('@forexplore/adaptation-service/integration-plan-agent') as {
   runIntegrationPlanAgent(input: { targetRoot: string; requirement: string; modules: ProjectModule[]; taskIdentity: string;
-    model: { apiKey: string; modelConfig: { apiBase: string; model: string } }; signal: AbortSignal }): Promise<{ protocol: GlobalProtocol; warning?: string }>;
+    model: { apiKey: string; modelConfig: Omit<PipelineModel, 'apiKey'> }; signal: AbortSignal }): Promise<{ protocol: GlobalProtocol; warning?: string }>;
 };
 import type { CodeIntelligenceHost } from './code-intelligence-host';
 import { ConfiguredModelReranker } from './model-reranker';
@@ -137,8 +137,9 @@ export class ProjectPipelineBackend {
       description: module.target.documentation ?? module.name, sourceFiles: module.target.module!.sourceFiles,
       coreApis: module.target.module?.coreApis ?? [], symbolKeys: [], evidenceIds: [], dependsOn: module.dependsOn }));
     log('正在制定项目 Integration Plan 与跨模块协议。');
+    const { apiKey, ...modelConfig } = this.model;
     const planned = await this.drivers.plan({ targetRoot: run.outputRoot!, requirement: run.requirement, modules,
-      taskIdentity: run.id, model: { apiKey: this.model.apiKey, modelConfig: { apiBase: this.model.apiBase, model: this.model.model } }, signal });
+      taskIdentity: run.id, model: { apiKey, modelConfig }, signal });
     signal.throwIfAborted();
     if (planned.warning) log(`Integration Plan 未完整生成，保留未确定项：${planned.warning}`);
     this.protocol = mergeGlobalProtocol(this.protocol, planned.protocol, run.id);

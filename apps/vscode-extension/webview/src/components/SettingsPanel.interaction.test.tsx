@@ -142,21 +142,41 @@ it('saves the latest draft with Ctrl+S or the IDE command and keeps validation a
   expect(afterClose.defaultPrevented).toBe(false);
 });
 
-it('shows URL only for custom interfaces or an existing nonstandard endpoint', async () => {
+it('lets the user choose 其它 and save their own URL, model and separate key', async () => {
+  (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
   const container = document.createElement('div'); document.body.append(container);
   const root = createRoot(container); unmount = () => root.unmount();
+  const save = vi.fn();
   const props = { topK: 4, repositoryPaths: [], repositoryStatuses: [], saving: false,
-    onCheckRepositories: vi.fn(), onSelectCodeIntelligenceProject: vi.fn(), onSave: vi.fn(), onCancel: vi.fn() };
+    onCheckRepositories: vi.fn(), onSelectCodeIntelligenceProject: vi.fn(), onSave: save, onCancel: vi.fn() };
   await act(async () => root.render(<SettingsPanel {...props} llm={{ ...DEFAULT_LLM_SETTINGS, apiBase: 'https://proxy.example/v1' }} />));
   expect(container.querySelector<HTMLInputElement>('[aria-label="API Base URL"]')!.value).toBe('https://proxy.example/v1');
-  await act(async () => {
+  const selectProvider = (provider: string) => act(async () => {
     const select = container.querySelector<HTMLSelectElement>('[aria-label="AI 服务商"]')!;
-    select.value = 'openai'; select.dispatchEvent(new Event('change', { bubbles: true }));
+    select.value = provider; select.dispatchEvent(new Event('change', { bubbles: true }));
   });
+  await selectProvider('openai');
   expect(container.querySelector('[aria-label="API Base URL"]')).toBeNull();
-  await act(async () => {
-    const select = container.querySelector<HTMLSelectElement>('[aria-label="AI 服务商"]')!;
-    select.value = 'custom'; select.dispatchEvent(new Event('change', { bubbles: true }));
+  expect(container.querySelector('option[value="custom"]')?.textContent).toBe('其它');
+  await selectProvider('custom');
+  const address = container.querySelector<HTMLInputElement>('[aria-label="API Base URL"]')!;
+  expect(address.value).toBe('');
+  expect(address.required).toBe(true);
+  const enter = (label: string, value: string) => act(async () => {
+    const input = container.querySelector<HTMLInputElement>(`[aria-label="${label}"]`)!;
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
   });
-  expect(container.querySelector<HTMLInputElement>('[aria-label="API Base URL"]')!.value).toBe(LLM_PRESETS.custom.apiBase);
+  const custom = { ...DEFAULT_LLM_SETTINGS, provider: 'custom' as const, apiBase: 'https://llm.example.test/gateway/v1', model: 'org/custom-model' };
+  await enter('API Base URL', custom.apiBase + '/');
+  await enter('模型名称', custom.model);
+  await enter('API Key', 'custom-test-key');
+  await act(async () => window.dispatchEvent(new Event('recast-save-settings')));
+  expect(save).toHaveBeenCalledWith({ llm: custom, topK: 4, repositoryPaths: [] }, 'custom-test-key');
+
+  await act(async () => root.render(<SettingsPanel {...props} llm={custom} />));
+  await selectProvider('openai');
+  await selectProvider('custom');
+  expect(container.querySelector<HTMLInputElement>('[aria-label="API Base URL"]')!.value).toBe(custom.apiBase);
+  expect(container.querySelector<HTMLInputElement>('[aria-label="模型名称"]')!.value).toBe(custom.model);
 });

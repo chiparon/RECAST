@@ -8,6 +8,7 @@ const runtime = await import(pathToFileURL(requireRuntime.resolve('@huggingface/
 const { AutoTokenizer, AutoModelForSequenceClassification, env } = runtime.default ?? runtime;
 env.cacheDir = process.env.FOREXPLORE_MODEL_CACHE ?? '/tmp/forexplore-model-cache';
 if (process.env.FOREXPLORE_MODEL_HOST) env.remoteHost = process.env.FOREXPLORE_MODEL_HOST;
+if (process.env.FOREXPLORE_MODEL_OFFLINE === '1') env.allowRemoteModels = false;
 const name = 'Xenova/bge-reranker-base';
 const revision = '280bcc27a84e0b898c251e06fddb25171bd9b101';
 const modelId = `${name}@${revision}`;

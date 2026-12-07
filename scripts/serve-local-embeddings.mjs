@@ -44,7 +44,7 @@ const complete = ['config.json', 'tokenizer.json', 'tokenizer_config.json']
   .every((name) => existsSync(cached(name)))
   && existsSync(path.join(modelDirectory, 'onnx'))
   && readdirSync(path.join(modelDirectory, 'onnx')).some((name) => name.endsWith('.onnx'));
-if (complete) env.allowRemoteModels = false;
+if (complete || process.env.FOREXPLORE_MODEL_OFFLINE === '1') env.allowRemoteModels = false;
 
 console.log(JSON.stringify({ stage: 'loading-model', model, revision, offline: env.allowRemoteModels === false }));
 

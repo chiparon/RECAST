@@ -2,6 +2,7 @@ import { createModelCredentialProvider, modelCredentialId, modelKeyRefusalReason
 import { setModelCredentialProvider } from './local-fetch';
 import { BackendProcess, type BackendLaunchConfiguration } from './backend-process';
 import { applyDevelopmentLaunchEnvironment } from './development-launch';
+import { applyKylinRuntimeEnvironment } from './kylin-runtime';
 import { TargetImportTasks, finishTargetImportModel } from './target-import-tasks';
 import { HistoryImportTasks } from './history-import-tasks';
 import { ConfiguredModelReranker } from './model-reranker';
@@ -176,6 +177,7 @@ function preloadedModelApiKey(): string | undefined {
 export function activate(context: vscode.ExtensionContext): void {
   extensionStopping = false;
   applyDevelopmentLaunchEnvironment(context.extensionPath, context.extensionMode === vscode.ExtensionMode.Development);
+  if (context.extensionMode === vscode.ExtensionMode.Production) applyKylinRuntimeEnvironment();
   const preloadedBindings = loadPreloadedBindings();
   preloadedRepositoryBindings = preloadedBindings.repositoryIds;
   preloadedProjectBindings = preloadedBindings.projectIds;
@@ -295,7 +297,7 @@ export function activate(context: vscode.ExtensionContext): void {
       const settings = loadSettings();
       const apiKey = (await context.secrets.get(modelCredentialId(settings.adaptationApiUrl, settings.llm)))?.trim() || preloadedModelApiKey()?.trim();
       if (!apiKey) throw new Error('请先在设置中配置模型 API Key。');
-      return { apiKey, apiBase: settings.llm.apiBase, model: settings.llm.model };
+      return { apiKey, apiBase: settings.llm.apiBase, model: settings.llm.model, provider: settings.llm.provider };
     },
     endpoint: () => ({ url: backendEndpoint(), token: backend.moduleGenerationToken }), publish,
     selectRoot: root => { projectPipelineRoot = root; },

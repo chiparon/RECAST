@@ -5,8 +5,10 @@ import { completeWithDeepSeek, completeWithDeepSeekTools } from './deepseek-clie
 import { modelCredentialScope } from './model-credential';
 import { modelSettingsScope, requestModelSettings } from './model-request';
 
+const customEndpoint = { apiBase: 'https://llm.example.test/openai/v1', model: 'org/custom-model' };
+
 function configured<T>(provider: LlmProvider, call: () => T) {
-  const { apiBase, model } = LLM_PRESETS[provider];
+  const { apiBase, model } = provider === 'custom' ? customEndpoint : LLM_PRESETS[provider];
   return modelSettingsScope.run({ provider, apiBase, model, maxOutputTokens: 2048 },
     () => modelCredentialScope.run(`key-${provider}`, call));
 }
@@ -24,9 +26,10 @@ describe('multi-provider model routing', () => {
     providers.forEach((provider, index) => {
       const [url, init] = request.mock.calls[index]!;
       const body = JSON.parse(String(init!.body));
-      expect(url).toBe(`${LLM_PRESETS[provider].apiBase}/chat/completions`);
+      const { apiBase, model } = provider === 'custom' ? customEndpoint : LLM_PRESETS[provider];
+      expect(url).toBe(`${apiBase}/chat/completions`);
       expect(new Headers(init!.headers).get('Authorization')).toBe(`Bearer key-${provider}`);
-      expect(body.model).toBe(LLM_PRESETS[provider].model);
+      expect(body.model).toBe(model);
       expect(body[provider === 'openai' ? 'max_completion_tokens' : 'max_tokens']).toBe(2048);
       expect('thinking' in body).toBe(provider === 'deepseek');
       expect(init!.redirect).toBe('error');

@@ -1,6 +1,9 @@
+import type { LlmProvider } from "@forexplore/contracts";
+
 export interface DeepSeekModelConfig {
   apiBase: string;
   model: string;
+  provider?: LlmProvider;
 }
 
 export function loadDeepSeekModelConfig(

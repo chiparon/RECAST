@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { ModuleProtocol, SearchCandidate, WorkspaceHistoryView } from '@forexplore/contracts';
+import type { LlmProvider, ModuleProtocol, SearchCandidate, WorkspaceHistoryView } from '@forexplore/contracts';
 import { buildModuleFunctionMapping, discoverExecutableFunctions, expandClassLevelFunctions } from '../../../scripts/module-function-mapping';
 import { checkPythonEntries, type PublicEntryCheck } from '@forexplore/translation-verifier-service/python-entries';
 import { contractPublicDeclarations } from './project-contract-test-draft';
@@ -11,7 +11,7 @@ import { contractCallEvidence } from '@forexplore/translation-verifier-service/c
 
 // Match the extension's existing runtime bridges: backend implementations are bundled,
 // while their independent TypeScript projects retain their own compiler options.
-export interface PipelineModel { apiKey: string; apiBase: string; model: string }
+export interface PipelineModel { apiKey: string; apiBase: string; model: string; provider?: LlmProvider }
 export interface PipelineModuleVerification {
   /** The failing caller's owning dependency will be checked after assembly. */
   deferredToModuleId?: string;

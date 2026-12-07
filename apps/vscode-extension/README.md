@@ -299,9 +299,9 @@ npm run test:project-analysis:live
 
 ## AI 服务与输出预算
 
-在 RECAST 面板右上角打开“设置”，选择 DeepSeek、OpenAI、Anthropic / Claude、Google Gemini、通义千问或自定义 OpenAI 兼容接口。预设会填入 API Base URL 与模型名称；模型可按账号实际开通权限修改。Claude 使用原生 `/messages` 和工具调用协议，其余使用 `/chat/completions`。
+在 RECAST 面板右上角打开“设置”，选择 DeepSeek、OpenAI、Anthropic / Claude、Google Gemini、通义千问或“其它”。预设服务会填入 API Base URL 与模型名称，模型可按账号实际开通权限修改。选“其它”时，填写服务商提供的 OpenAI 兼容 API Base URL（例如 `https://api.example.com/v1`）和完整模型名。
 
-1. 在同一张 AI 服务卡片中选择服务商、填写模型名称并配置 API Key。常用服务使用内置地址；仅自定义接口或已有的非默认地址显示 URL 输入框。
+1. 在 AI 服务卡片中配置模型名称和 API Key。“其它”和已有非默认地址会显示 URL 输入框。远程模型地址使用 HTTPS，运行 RECAST 的机器上的本机模型服务可用 HTTP。运行完整项目流水线时，自定义接口需要提供带工具调用的 `/chat/completions`（Verifier 等阶段）和 `/responses`（Codex CLI）。
 2. 选择“每次最大输出 Token”：1,024 / 2,048 / 4,096 / 8,192 / 16,384 / 32,768，默认 8,192。它限制每次模型请求的输出；输入 Token 和多步骤任务的累计用量不计入此限制。所选模型必须支持相应上限，输出截断会提示提高上限。
 3. 直接填写 API Key 后保存，服务商与密钥一起生效。密钥按服务商、API Base URL 与本地后端地址分别保存在 SecretStorage；切换服务商或地址会清空尚未保存的密钥草稿。
 

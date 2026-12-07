@@ -90,6 +90,11 @@ export function SettingsPanel({
     setDraftPaths((current) => current.filter((_, itemIndex) => itemIndex !== index));
   }
 
+  function selectProvider(provider: LlmProvider): void {
+    const { apiBase, model } = provider === 'custom' && llm.provider === 'custom' ? llm : LLM_PRESETS[provider];
+    setDraftLlm(current => ({ ...current, provider, apiBase, model }));
+  }
+
   function submit(event: React.FormEvent<HTMLFormElement>): void {
     event.preventDefault();
     if (saving || browsing) return;
@@ -135,12 +140,13 @@ export function SettingsPanel({
         <div className="card-heading"><span>AI 服务</span></div>
         <div className="model-settings-grid">
           <label>服务商<select aria-label="AI 服务商" value={draftLlm.provider} disabled={saving}
-            onChange={event => { const provider = event.target.value as LlmProvider; setDraftLlm(current => ({ ...current, provider, apiBase: LLM_PRESETS[provider].apiBase, model: LLM_PRESETS[provider].model })); }}>
+            onChange={event => selectProvider(event.target.value as LlmProvider)}>
             {Object.entries(LLM_PRESETS).map(([id, preset]) => <option key={id} value={id}>{preset.label}</option>)}
           </select></label>
           <label>模型<input aria-label="模型名称" value={draftLlm.model} maxLength={200} required disabled={saving}
             onChange={event => setDraftLlm(current => ({ ...current, model: event.target.value }))} /></label>
           {showApiBase ? <label className="model-endpoint">自定义 API 地址<input aria-label="API Base URL" type="url" value={draftLlm.apiBase} maxLength={1000} required disabled={saving}
+            placeholder="https://api.example.com/v1" spellCheck={false}
             onChange={event => setDraftLlm(current => ({ ...current, apiBase: event.target.value }))} /></label> : null}
           <div className="model-key-section" role="group" aria-label={`${LLM_PRESETS[draftLlm.provider].label} API Key`}>
             <label htmlFor="model-api-key">API Key</label>

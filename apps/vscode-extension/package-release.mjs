@@ -17,7 +17,8 @@ try {
     await cp(path.join(root, entry), path.join(staging, entry), { recursive: true });
   }
   for (const name of ['LICENSE', 'LICENSE.md', 'LICENSE.txt']) {
-    if (existsSync(path.join(root, name))) await cp(path.join(root, name), path.join(staging, name));
+    const license = [path.join(root, name), path.join(root, '../..', name)].find(existsSync);
+    if (license) await cp(license, path.join(staging, name));
   }
   await build({
     configFile: path.join(root, 'vite.config.ts'),

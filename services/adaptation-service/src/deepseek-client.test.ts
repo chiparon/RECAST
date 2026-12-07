@@ -54,6 +54,25 @@ describe("DeepSeek chat-completions client", () => {
     ).rejects.toThrow(/^DeepSeek API error 401$/);
   });
 
+  it("uses the custom endpoint for direct pipeline calls without sending DeepSeek options", async () => {
+    const request = vi.fn(async (_url: URL | RequestInfo, _init?: RequestInit) => Response.json({
+      choices: [{ message: { content: "completed" } }],
+    }));
+
+    await expect(completeWithDeepSeek([{ role: "user", content: "Plan integration." }], {
+      apiKey: "test-key",
+      modelConfig: { provider: "custom", apiBase: "https://example.test/gateway/v1", model: "org/custom-model" },
+      request,
+    })).resolves.toBe("completed");
+
+    const [url, init] = request.mock.calls[0]!;
+    expect(url).toBe("https://example.test/gateway/v1/chat/completions");
+    expect(new Headers(init?.headers).get("Authorization")).toBe("Bearer test-key");
+    const body = JSON.parse(String(init?.body));
+    expect(body.model).toBe("org/custom-model");
+    expect(body).not.toHaveProperty("thinking");
+  });
+
   it("serializes declared functions and returns provider tool calls without executing them", async () => {
     const request = vi.fn(async (_url: URL | RequestInfo, _init?: RequestInit) => new Response(JSON.stringify({
       choices: [{ message: {
