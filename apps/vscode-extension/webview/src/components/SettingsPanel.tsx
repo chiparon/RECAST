@@ -180,9 +180,9 @@ export function SettingsPanel({
       </section>
 
       <section className="card settings-section" aria-label="验证环境">
-        <div className="card-heading"><span>验证环境 · Python</span></div>
-        <p className="settings-intro">默认自动寻找解释器。项目需要特定环境时，可以手动选择，也可以检查它是否具备运行测试所需的依赖。</p>
-        <button type="button" onClick={onConfigureVerifierEnvironment}>选择或检查 Python 环境</button>
+        <div className="card-heading"><span>项目验证环境</span></div>
+        <p className="settings-intro">选择项目目录，检查对应语言的工具和测试框架，或配置构建与验收命令。</p>
+        <button type="button" onClick={onConfigureVerifierEnvironment}>配置项目验证环境</button>
       </section>
 
       <section className="card settings-section" aria-label="代码智能索引状态">

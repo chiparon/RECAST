@@ -10,6 +10,7 @@
     "./test-case-reports": "./src/host/testing/test-case-reports.ts",
     "./test-authoring-failure": "./src/host/testing/test-authoring-failure.ts",
     "./python-environment": "./src/host/testing/python-environment.ts",
+    "./project-toolchain": "./src/host/testing/project-toolchain.ts",
     "./project-files": "./src/host/tools/project-files.ts",
     "./output-limit-error": "./src/host/agent/output-limit-error.ts",
     "./chat-model": "./src/host/agent/chat-model.ts",
