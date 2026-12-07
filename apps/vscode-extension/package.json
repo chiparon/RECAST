@@ -361,6 +361,7 @@
     "test": "vitest run",
     "test:integration": "npm run build && node esbuild.integration.mjs && tsx src/test/integration/run-tests.ts",
     "package": "vsce package --no-dependencies --allow-missing-repository",
+    "package:client": "node package-client.mjs",
     "package:release": "node package-release.mjs"
   },
   "dependencies": {

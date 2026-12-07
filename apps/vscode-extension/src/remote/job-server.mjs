@@ -82,13 +82,13 @@ export async function createJobServer({ directory, users, execute, log = () => {
     try {
       const route = new URL(req.url, 'http://localhost').pathname;
       const token = /^Bearer (.+)$/.exec(req.headers.authorization ?? '')?.[1];
-      const owner = token && Object.entries(users).find(([, stored]) => timingSafeEqual(digest(stored), digest(token)))?.[0];
+      const owner = token && Object.entries(typeof users === 'function' ? await users() : users).find(([, stored]) => timingSafeEqual(digest(stored), digest(token)))?.[0];
       if (!owner) throw fail(401, '服务器连接令牌无效。');
       if (route === '/v1/health' && req.method === 'GET') return json(200, { service: 'recast-projects', version: 1 });
       if (route === '/v1/jobs' && req.method === 'GET') return json(200, [...jobs.values()].filter(j => j.owner === owner).reverse().map(summary));
       if (route === '/v1/jobs' && req.method === 'POST') {
         const input = await requestJson(req);
-        if (!input || typeof input.requirement !== 'string' || !input.requirement.trim() || typeof input.name !== 'string' || !input.name.trim()) throw fail(400, '请填写项目名称和需求。');
+        if (!input || typeof input.requirement !== 'string' || !input.requirement.trim() || input.requirement.length > 8000 || typeof input.name !== 'string' || !input.name.trim()) throw fail(400, '请填写项目名称和 1 到 8000 字的需求。');
         const job = { id: randomUUID(), owner, name: input.name.slice(0, 240), requirement: input.requirement,
           status: 'created', stage: 'upload', message: '等待上传项目', createdAt: new Date().toISOString() };
         await mkdir(path.join(directory, job.id), { mode: 0o700 });

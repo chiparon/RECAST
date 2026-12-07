@@ -740,6 +740,7 @@ export class CodeIntelligenceHost {
     const repositoryIds = (await runtime.registry.list?.() ?? [])
       .filter((repository) => repository.role === 'history' && this.#visibleRepositoryIds.has(repository.repositoryId))
       .map((repository) => repository.repositoryId);
+    if (!repositoryIds.length) return [];
     return reranker ? runtime.moduleImplementationSearch.search({ ...request, repositoryIds }, signal, reranker)
       : runtime.moduleImplementationSearch.search({ ...request, repositoryIds }, signal);
   }

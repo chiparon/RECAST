@@ -19,14 +19,17 @@ interface Input { directory: string; name: string; requirement: string; historyO
 const stop = new AbortController();
 process.on('disconnect', () => stop.abort());
 process.on('message', (msg: { type?: string }) => { if (msg.type === 'cancel') stop.abort(); });
+function send(message: Record<string, unknown>) {
+  if (process.connected) process.send?.(message, () => {});
+}
 process.once('message', async (input: Input) => {
   try {
     await run(input);
-    process.send?.({ type: 'done' });
+    send({ type: 'done' });
   } catch (error) {
-    process.send?.({ type: 'error', message: error instanceof Error ? error.message : String(error) });
+    send({ type: 'error', message: error instanceof Error ? error.message : String(error) });
     process.exitCode = 1;
-  } finally { process.disconnect?.(); }
+  } finally { if (process.connected) process.disconnect?.(); }
 });
 
 async function run({ directory, name, requirement, config, historyOnly }: Input) {
@@ -36,7 +39,7 @@ async function run({ directory, name, requirement, config, historyOnly }: Input)
   const source = historyOnly ? directory : path.join(directory, 'source');
   const model = { ...parseLlmSettings({ ...DEFAULT_LLM_SETTINGS, provider: config.provider, apiBase: config.apiBase, model: config.model }), apiKey: config.apiKey };
   function progress(stage: string, message: string) {
-    process.send?.({ type: 'progress', stage, message: message.replaceAll(config.apiKey, '[redacted]') });
+    send({ type: 'progress', stage, message: message.replaceAll(config.apiKey, '[redacted]') });
   }
   const endpoint = () => backend.url ?? 'http://127.0.0.1:8788';
   let index: CodeIntelligenceHost;
@@ -47,7 +50,7 @@ async function run({ directory, name, requirement, config, historyOnly }: Input)
   }), message => progress('backend', message));
   setModelCredentialProvider(async url => url.origin === backend.url ? { apiKey: model.apiKey,
     settings: { provider: model.provider, model: model.model, apiBase: model.apiBase, maxOutputTokens: model.maxOutputTokens } } : undefined);
-  const runtimeOptions = codeIntelligenceRuntimeOptionsFromEnvironment(process.env, { allowInMemory: false });
+  const runtimeOptions = codeIntelligenceRuntimeOptionsFromEnvironment({ CODE_INTELLIGENCE_SEEKDB_DATABASE: 'recast', ...process.env }, { allowInMemory: false });
   runtimeOptions.moduleCandidateReranker = new ConfiguredModelReranker(endpoint, () => backend.ensure());
   index = new CodeIntelligenceHost({ runtimeOptions,
     hierarchyPlanner: new HttpModuleHierarchyPlanner(endpoint),
@@ -71,7 +74,10 @@ async function run({ directory, name, requirement, config, historyOnly }: Input)
     if (!target) throw Error('请选择一个可识别的项目根目录上传；多工程仓库可选择其中一个子工程。');
     const exec = new ProjectExecution({ storageRoot: directory, extensionPath, codeIntelligence: index,
       endpoint: () => ({ url: endpoint() }), ensureStarted: () => backend.ensure(), model: async () => model,
-      selectRoot: () => {}, checkInput: () => {}, settings: () => ({}),
+      selectRoot: () => {}, checkInput: () => {}, settings: () => ({
+        compileCommand: process.env.ADAPTATION_WORKSPACE_COMPILE_COMMAND ? JSON.parse(process.env.ADAPTATION_WORKSPACE_COMPILE_COMMAND) : undefined,
+        verification: process.env.ADAPTATION_WORKSPACE_VERIFICATION ? JSON.parse(process.env.ADAPTATION_WORKSPACE_VERIFICATION) : undefined,
+      }),
       resolvePython: root => resolveVerifierPython(root, process.env),
       changed: run => progress(run.stage, run.error ?? run.events.at(-1)?.message ?? run.status) });
     signal.throwIfAborted();

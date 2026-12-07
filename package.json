@@ -17,6 +17,7 @@
     "prebuild:extension": "node scripts/check-platform-workspace.mjs",
     "pretest": "node scripts/check-platform-workspace.mjs",
     "dev": "npm run dev:extension",
+    "test:remote": "node --test apps/vscode-extension/src/remote/remote-projects.node-test.mjs",
     "server": "node apps/vscode-extension/dist/extension/project-server.cjs",
     "services:up": "node scripts/start-recast-services.mjs",
     "check:hygiene": "node scripts/check-repo-hygiene.mjs",

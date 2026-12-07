@@ -6,7 +6,7 @@ import { RemoteProjects, serverUrl, type Job } from './client-api.mjs';
 const settings = () => vscode.workspace.getConfiguration('forexplore');
 const base = () => settings().inspect<string>('projectServerUrl')?.globalValue?.trim() || '';
 const label: Record<string, string> = { created: '待上传', uploading: '上传中', running: '运行中', completed: '完成', failed: '失败', cancelled: '已取消', interrupted: '已中断' };
-export function setupRemoteWorkbench(context: vscode.ExtensionContext): boolean {
+export function setupRemoteWorkbench(context: vscode.ExtensionContext, clientOnly = false): boolean {
   const output = vscode.window.createOutputChannel('RECAST 远程任务');
   context.subscriptions.push(output);
   const secret = (url: string) => 'recast.project-server:' + serverUrl(url);
@@ -28,17 +28,18 @@ export function setupRemoteWorkbench(context: vscode.ExtensionContext): boolean 
     await new RemoteProjects(url, token.trim()).health();
     await context.secrets.store(secret(url), token.trim());
     await settings().update('projectServerUrl', url, vscode.ConfigurationTarget.Global);
-    await vscode.commands.executeCommand('workbench.action.reloadWindow');
+    if (clientOnly) void vscode.window.showInformationMessage('已连接 RECAST 项目服务器。');
+    else await vscode.commands.executeCommand('workbench.action.reloadWindow');
   });
-  async function submit() {
+  async function submit(selected?: vscode.Uri, suppliedRequirement?: string) {
     const api = await client();
-    const choice = await vscode.window.showOpenDialog({ title: '选择要上传的项目或骨架', canSelectFiles: false, canSelectFolders: true, canSelectMany: false, defaultUri: vscode.workspace.workspaceFolders?.[0]?.uri });
+    const choice = selected instanceof vscode.Uri ? [selected] : await vscode.window.showOpenDialog({ title: '选择要上传的项目或骨架', canSelectFiles: false, canSelectFolders: true, canSelectMany: false, defaultUri: vscode.workspace.workspaceFolders?.[0]?.uri });
     const folder = choice?.[0]; if (!folder) return;
-    const method = await vscode.window.showQuickPick(['输入需求', '从文件读取需求'], { title: '项目需求' });
+    const method = typeof suppliedRequirement === 'string' ? '指定需求' : await vscode.window.showQuickPick(['输入需求', '从文件读取需求'], { title: '项目需求' });
     if (!method) return;
-    let requirement: string | undefined;
+    let requirement: string | undefined = suppliedRequirement;
     if (method === '输入需求') requirement = await vscode.window.showInputBox({ title: '要实现什么？', ignoreFocusOut: true });
-    else {
+    else if (method === '从文件读取需求') {
       const docs = await vscode.window.showOpenDialog({ title: '选择需求文件', canSelectMany: false });
       if (docs?.[0]) requirement = await readFile(docs[0].fsPath, 'utf8');
     }
@@ -50,6 +51,7 @@ export function setupRemoteWorkbench(context: vscode.ExtensionContext): boolean 
     });
     void vscode.window.showInformationMessage('已提交 ' + job.name + '。关闭 VS Code 后服务器会继续运行。');
     watch(api, job);
+    return job;
   }
   let timer: NodeJS.Timeout | undefined;
   const status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left);
@@ -91,9 +93,10 @@ export function setupRemoteWorkbench(context: vscode.ExtensionContext): boolean 
     }
   }
   command('forexplore.remoteProjects', jobs); command('forexplore.remoteSubmit', submit);
-  if (!base()) return false;
+  if (!base() && !clientOnly) return false;
   command('forexplore.showPanel', async () => {
-    const pick = await vscode.window.showQuickPick(['提交项目', '我的任务', '更换服务器', '切回本地工作台'], { title: 'RECAST · ' + base() });
+    if (!base()) return vscode.commands.executeCommand('forexplore.connectProjectServer');
+    const pick = await vscode.window.showQuickPick(['提交项目', '我的任务', '更换服务器', ...(clientOnly ? [] : ['切回本地工作台'])], { title: 'RECAST · ' + base() });
     if (pick === '提交项目') await submit();
     if (pick === '我的任务') await jobs();
     if (pick === '更换服务器') await vscode.commands.executeCommand('forexplore.connectProjectServer');

@@ -93,7 +93,7 @@ async function serve() {
   await access(path.join(__dirname, 'project-worker.cjs'));
   const directory = path.join(root, 'jobs');
   const controller = new AbortController();
-  const server = await createJobServer({ directory, users: config.users, execute: job => worker(config, job), log: value => console.log(value) });
+  const server = await createJobServer({ directory, users: async () => (await load()).users, execute: job => worker(config, job), log: value => console.log(value) });
   async function stop() { controller.abort(); await server.close(); }
   process.once('SIGTERM', stop); process.once('SIGINT', stop);
   if (config.history.length) {
@@ -117,7 +117,7 @@ async function main() {
     config.users[name] ||= token(); await save(config);
     console.log(name + ' 的插件连接令牌：' + config.users[name]); return;
   }
-  console.log('RECAST 服务端\n  configure    交互配置 API、端口和历史仓\n  user <名称>  获取此用户的插件令牌（新用户在下次启动时生效）\n  serve        启动服务，持续接收任务');
+  console.log('RECAST 服务端\n  configure    交互配置 API、端口和历史仓\n  user <名称>  获取此用户的插件令牌\n  serve        启动服务，持续接收任务');
   if (!['--help','-h','help'].includes(command)) process.exitCode = 1;
 }
 main().catch(error => { console.error(error.message); process.exitCode = 1; });
